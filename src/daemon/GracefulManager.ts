@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
+import type { ReloadUpdate } from '../types/index.js';
 import type { ManagedProcess } from './ManagedProcess.js';
 
 export class GracefulManager extends EventEmitter {
   private reloadInProgress = new Map<number, boolean>();
 
-  async reload(container: ManagedProcess): Promise<void> {
+  async reload(container: ManagedProcess, update?: ReloadUpdate): Promise<boolean> {
     const processId = container.id;
 
     if (this.reloadInProgress.get(processId)) {
@@ -19,12 +20,13 @@ export class GracefulManager extends EventEmitter {
     });
 
     try {
-      await container.reload();
+      const complete = await container.reload(update);
 
       this.emit('reload:complete', {
         processName: container.config.name,
         processId: container.id,
       });
+      return complete;
     } finally {
       this.reloadInProgress.delete(processId);
     }

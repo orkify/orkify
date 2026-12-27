@@ -231,7 +231,7 @@ describe('DeployExecutor.execute() — local deploy', () => {
 
   function createMockOrchestrator(reconcileResult?: ReconcileResult) {
     const emitter = new EventEmitter();
-    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [] };
+    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
     return Object.assign(emitter, { reconcile });
   }
@@ -258,6 +258,84 @@ describe('DeployExecutor.execute() — local deploy', () => {
       ...overrides,
     };
   }
+
+  describe('when the new version does not start', () => {
+    const OK: ReconcileResult = { started: [], reloaded: ['app'], deleted: [], failed: [] };
+    const FAILED: ReconcileResult = { started: [], reloaded: [], deleted: [], failed: ['app'] };
+
+    /** Deploy a Next.js project; returns the result and the reported phases. */
+    async function run(orchestrator: ReturnType<typeof createMockOrchestrator>, version: number) {
+      const projectDir = join(tempDir, `project-${version}`);
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, 'package.json'), JSON.stringify({ name: 'test-app' }));
+      writeFileSync(join(projectDir, 'next.config.js'), 'module.exports = {};');
+      writeFileSync(join(projectDir, 'index.js'), '');
+      writeFileSync(join(projectDir, ORKIFY_CONFIG_FILE), ORKIFY_YML_MINIMAL);
+      const executor = new DeployExecutor(
+        { apiKey: '', apiHost: '' },
+        orchestrator as never,
+        createStubTelemetry() as never,
+        makeCmd({ version }),
+        {
+          localTarball: await createTarball(projectDir),
+          secrets: {},
+          skipInstall: true,
+          skipTelemetry: true,
+          skipMonitor: true,
+          deploysDir: join(tempDir, 'deploys'),
+        }
+      );
+      const phases: string[] = [];
+      executor.setProgressCallback((phase) => phases.push(phase));
+      return { result: await executor.execute(), phases };
+    }
+
+    const deploymentIds = (orchestrator: ReturnType<typeof createMockOrchestrator>) =>
+      orchestrator.reconcile.mock.calls.map((call) => call[1].NEXT_DEPLOYMENT_ID);
+
+    it('rolls back to the previous release with its own deployment id', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.reconcile.mockResolvedValueOnce(FAILED);
+      const { result, phases } = await run(orchestrator, 2);
+
+      expect(result).toEqual({
+        success: false,
+        error: 'New version failed to start: app, rolled back',
+      });
+      expect(phases.at(-1)).toBe('rolled_back');
+      expect(readlinkSync(join(tempDir, 'deploys', 'current'))).toContain('local-1');
+      const [first, failed, rolledBack] = deploymentIds(orchestrator);
+      expect(first).toMatch(/^v1-/);
+      expect(failed).toMatch(/^v2-/);
+      expect(rolledBack).toBe(first);
+    });
+
+    it('sets no deployment id when the previous release did not record one', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      const metaPath = join(tempDir, 'deploys', 'releases', 'local-1', DEPLOY_META_FILE);
+      writeFileSync(metaPath, JSON.stringify({ version: 1, artifactId: 'test' }));
+      orchestrator.reconcile.mockResolvedValueOnce(FAILED);
+      await run(orchestrator, 2);
+      expect(deploymentIds(orchestrator)[2]).toBeUndefined();
+    });
+
+    it('says so when the previous release cannot be reloaded either', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.reconcile.mockResolvedValue(FAILED);
+      const { result } = await run(orchestrator, 2);
+      expect(result.error).toContain('previous version failed to reload: app');
+    });
+
+    it('fails when there is nothing to roll back to', async () => {
+      const { result, phases } = await run(createMockOrchestrator(FAILED), 1);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('no previous version to rollback to');
+      expect(phases.at(-1)).toBe('failed');
+    });
+  });
 
   it('successful local deploy: extract → symlink → reconcile', async () => {
     // Create project
@@ -396,7 +474,9 @@ describe('DeployExecutor — progress and output callbacks', () => {
 
   function createMockOrchestrator() {
     const emitter = new EventEmitter();
-    const reconcile = vi.fn().mockResolvedValue({ started: ['app'], reloaded: [], deleted: [] });
+    const reconcile = vi
+      .fn()
+      .mockResolvedValue({ started: ['app'], reloaded: [], deleted: [], failed: [] });
     return Object.assign(emitter, { reconcile });
   }
 
@@ -583,7 +663,7 @@ describe('DeployExecutor — runtime NODE_ENV default', () => {
 
   function createMockOrchestrator(reconcileResult?: ReconcileResult) {
     const emitter = new EventEmitter();
-    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [] };
+    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
     return Object.assign(emitter, { reconcile });
   }
@@ -770,7 +850,7 @@ describe('DeployExecutor — telemetry lifecycle events', () => {
 
   function createMockOrchestrator(reconcileResult?: ReconcileResult) {
     const emitter = new EventEmitter();
-    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [] };
+    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
     return Object.assign(emitter, { reconcile });
   }
@@ -896,7 +976,7 @@ describe('DeployExecutor — verifySha256', () => {
 
   function createMockOrchestrator(reconcileResult?: ReconcileResult) {
     const emitter = new EventEmitter();
-    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [] };
+    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
     return Object.assign(emitter, { reconcile });
   }
@@ -984,7 +1064,7 @@ describe('DeployExecutor — monitorCrashWindow', () => {
 
   function createMockOrchestrator(reconcileResult?: ReconcileResult) {
     const emitter = new EventEmitter();
-    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [] };
+    const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
     return Object.assign(emitter, { reconcile });
   }
@@ -1114,7 +1194,9 @@ describe('DeployExecutor — cleanupOldReleases', () => {
 
   function createMockOrchestrator() {
     const emitter = new EventEmitter();
-    const reconcile = vi.fn().mockResolvedValue({ started: ['app'], reloaded: [], deleted: [] });
+    const reconcile = vi
+      .fn()
+      .mockResolvedValue({ started: ['app'], reloaded: [], deleted: [], failed: [] });
     return Object.assign(emitter, { reconcile });
   }
 

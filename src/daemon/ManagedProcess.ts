@@ -6,7 +6,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pidusage from 'pidusage';
-import type { ProcessConfig, ProcessInfo, WorkerInfo } from '../types/index.js';
+import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
 import {
   ExecMode,
   LAUNCH_TIMEOUT,
@@ -64,6 +64,8 @@ export class ManagedProcess extends EventEmitter {
   private watcher: FSWatcher | null = null;
   private isShuttingDown = false;
   private isReloading = false;
+  /** A worker of the current primary has listened or sent 'ready'. */
+  private hasReadyWorkers = false;
   private statsInterval: NodeJS.Timeout | null = null;
   private forkRestarts = 0;
   private forkCrashes = 0;
@@ -363,6 +365,30 @@ export class ManagedProcess extends EventEmitter {
   private async startCluster(): Promise<void> {
     const clusterWrapperPath = join(__dirname, '..', 'cluster', 'ClusterWrapper.js');
 
+    const env = this.buildClusterEnv();
+    this.hasReadyWorkers = false;
+
+    // Spawn the cluster wrapper as the primary
+    // windowsHide is supported by fork() but not in TypeScript types
+    // See: https://github.com/nodejs/node/issues/17370
+    this.clusterPrimary = fork(clusterWrapperPath, [], {
+      cwd: this.config.cwd,
+      env,
+      execArgv: this.config.nodeArgs,
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      detached: false,
+      windowsHide: true, // Hide subprocess console window on Windows
+    } as Parameters<typeof fork>[2]);
+
+    this.recentStderr = [];
+    this.setupClusterHandlers(this.clusterPrimary);
+
+    // Wait for primary to be ready
+    await this.waitForPrimaryReady();
+  }
+
+  /** Environment of the cluster primary, which its workers inherit. */
+  private buildClusterEnv(): Record<string, string> {
     const env: Record<string, string> = {
       ...(process.env as Record<string, string>),
       ...this.config.env,
@@ -394,23 +420,7 @@ export class ManagedProcess extends EventEmitter {
       env.ORKIFY_ARGS = JSON.stringify(this.config.args);
     }
 
-    // Spawn the cluster wrapper as the primary
-    // windowsHide is supported by fork() but not in TypeScript types
-    // See: https://github.com/nodejs/node/issues/17370
-    this.clusterPrimary = fork(clusterWrapperPath, [], {
-      cwd: this.config.cwd,
-      env,
-      execArgv: this.config.nodeArgs,
-      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-      detached: false,
-      windowsHide: true, // Hide subprocess console window on Windows
-    } as Parameters<typeof fork>[2]);
-
-    this.recentStderr = [];
-    this.setupClusterHandlers(this.clusterPrimary);
-
-    // Wait for primary to be ready
-    await this.waitForPrimaryReady();
+    return env;
   }
 
   private setupClusterHandlers(primary: ChildProcess): void {
@@ -434,6 +444,7 @@ export class ManagedProcess extends EventEmitter {
 
         case 'worker:ready': {
           const readyWorkerId = msg.workerId as number;
+          this.hasReadyWorkers = true;
           this.clearLaunchTimer(readyWorkerId);
           this.updateWorkerState(readyWorkerId, { ready: true, status: ProcessStatus.ONLINE });
           this.emit('worker:ready', readyWorkerId);
@@ -446,6 +457,7 @@ export class ManagedProcess extends EventEmitter {
           if (addr?.port && !this.detectedPort) {
             this.detectedPort = addr.port;
           }
+          this.hasReadyWorkers = true;
           this.clearLaunchTimer(listeningWorkerId);
           this.updateWorkerState(listeningWorkerId, { ready: true, status: ProcessStatus.ONLINE });
           this.emit('worker:ready', listeningWorkerId);
@@ -1003,11 +1015,28 @@ export class ManagedProcess extends EventEmitter {
     await this.start();
   }
 
-  async reload(): Promise<void> {
+  /**
+   * Whether a reload can replace the workers. A cluster whose workers never
+   * signal readiness can only be restarted: a rolling reload waits for that
+   * signal before it retires an old worker.
+   */
+  canReload(): boolean {
+    if (!this.isRunning()) return false;
+    if (this.config.execMode === ExecMode.FORK) return true;
+    return !!this.clusterPrimary?.connected && this.hasReadyWorkers;
+  }
+
+  /**
+   * Replace the workers, optionally with the environment and working directory
+   * of a new release. Returns false if any worker still runs the old code.
+   */
+  async reload(update?: ReloadUpdate): Promise<boolean> {
+    if (update) Object.assign(this.config, update);
+
     if (this.config.execMode === ExecMode.FORK) {
       // For fork mode, just restart
       await this.restart();
-      return;
+      return true;
     }
 
     // For cluster mode, send reload command to primary
@@ -1027,20 +1056,34 @@ export class ManagedProcess extends EventEmitter {
     const reloadTimeout = Math.max(this.config.workerCount * perSlotSuccess, failurePath) + 5000;
 
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const finish = () => {
+        clearTimeout(timeout);
+        this.off('reload:complete', onComplete);
+        this.off('primary:exit', onPrimaryExit);
         this.isReloading = false;
+      };
+
+      const timeout = setTimeout(() => {
+        finish();
         reject(new Error('Reload timeout'));
       }, reloadTimeout);
 
-      const onComplete = () => {
-        clearTimeout(timeout);
-        this.off('reload:complete', onComplete);
-        this.isReloading = false;
-        resolve();
+      const onComplete = ({ results }: { results: Array<{ status: string }> }) => {
+        finish();
+        resolve(results.length > 0 && results.every((r) => r.status === 'success'));
+      };
+
+      const onPrimaryExit = () => {
+        finish();
+        reject(new Error('Cluster primary exited during reload'));
       };
 
       this.on('reload:complete', onComplete);
-      primary.send({ type: 'reload' });
+      this.on('primary:exit', onPrimaryExit);
+      primary.send({
+        type: 'reload',
+        ...(update && { env: this.buildClusterEnv(), cwd: this.config.cwd }),
+      });
     });
   }
 

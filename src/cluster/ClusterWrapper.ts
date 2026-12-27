@@ -149,8 +149,10 @@ function setupCluster(): void {
       }
       reloadCandidateWorkerIds.delete(worker.id);
 
-      // Auto-restart if not shutting down or reloading
-      if (!isShuttingDown && !isReloading) {
+      // Auto-restart if not shutting down or reloading. A slot that is still in
+      // use belongs to a replaced worker or a killed reload candidate whose exit
+      // arrived late: respawning it would leave two workers in one slot.
+      if (!isShuttingDown && !isReloading && !slotStillInUse) {
         log(`Restarting worker ${slotId}...`);
         spawnWorker(slotId);
       }
@@ -321,7 +323,40 @@ interface SlotResult {
   error?: string;
 }
 
-async function reload(): Promise<void> {
+/**
+ * Take over the environment and working directory of a new release. Workers
+ * inherit both from this process, which itself survives the reload.
+ */
+function applyReloadUpdate(update: ReloadMessage): void {
+  if (update.env) {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in update.env)) delete process.env[key];
+    }
+    Object.assign(process.env, update.env);
+  }
+  // Also needed when the path is unchanged: `current` is a symlink, and the
+  // working directory still points at the release it was resolved to.
+  if (update.cwd) process.chdir(update.cwd);
+}
+
+/** Respawn workers that died during the reload, while auto-restart was off. */
+function refillEmptySlots(): void {
+  if (isShuttingDown) return;
+  const used = new Set(Array.from(workers.values(), (w) => w.id));
+  for (let slotId = 0; slotId < WORKER_COUNT; slotId++) {
+    if (!used.has(slotId)) {
+      log(`Restarting worker ${slotId}...`);
+      spawnWorker(slotId);
+    }
+  }
+}
+
+interface ReloadMessage {
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
+async function reload(update: ReloadMessage): Promise<void> {
   if (isReloading) {
     log('Reload already in progress');
     return;
@@ -331,6 +366,7 @@ async function reload(): Promise<void> {
   const slotResults: SlotResult[] = [];
 
   try {
+    applyReloadUpdate(update);
     log(`Starting rolling reload of ${workers.size} workers...`);
 
     // Get current worker states
@@ -365,6 +401,7 @@ async function reload(): Promise<void> {
 
           // Small delay to ensure cluster has registered new worker for load balancing
           await new Promise((r) => setTimeout(r, 50));
+          if (newState.worker.isDead()) throw new Error(`Worker ${slotId} died after startup`);
 
           // New worker is ready — promote it. Remove from candidates so
           // subsequent events (if any) propagate normally.
@@ -434,9 +471,12 @@ async function reload(): Promise<void> {
     } else {
       log('Rolling reload complete');
     }
+  } catch (err) {
+    log(`Rolling reload failed: ${err instanceof Error ? err.message : String(err)}`);
+    slotResults.push({ slotId: -1, status: 'failed', retries: 0, error: String(err) });
   } finally {
     isReloading = false;
-    reloadCandidateWorkerIds.clear();
+    refillEmptySlots();
 
     if (process.send) {
       process.send({ type: 'reload:complete', results: slotResults });
@@ -525,6 +565,10 @@ function waitForReady(state: WorkerState, timeout: number): Promise<void> {
         clearTimeout(timer);
         clearInterval(checkReadyInterval);
         doResolve();
+      } else if (state.worker.isDead()) {
+        clearTimeout(timer);
+        clearInterval(checkReadyInterval);
+        reject(new Error(`Worker ${state.id} exited before it was ready`));
       }
     }, 100);
 
@@ -650,7 +694,7 @@ process.on('message', async (message: unknown) => {
 
   switch (msg.type) {
     case 'reload':
-      await reload();
+      await reload(msg as ReloadMessage);
       break;
     case 'restart-worker':
       await restartWorker(msg.workerId as number);

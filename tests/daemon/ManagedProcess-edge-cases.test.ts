@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
 import { ExecMode } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
@@ -587,6 +587,74 @@ describe('ManagedProcess edge cases', () => {
       expect(restartedWorkers).toEqual([0, 1, 0]);
 
       internal.isShuttingDown = true;
+    });
+
+    describe('cluster reload', () => {
+      function createCluster() {
+        const container = new ManagedProcess(
+          0,
+          createConfig({ workerCount: 2, execMode: ExecMode.CLUSTER, env: { SECRET: 'one' } })
+        );
+        const send = vi.fn();
+        const primary = Object.assign(new EventEmitter(), {
+          connected: true,
+          stdout: null,
+          stderr: null,
+          send,
+        });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const internal = container as any;
+        internal.clusterPrimary = primary;
+        internal.setupClusterHandlers(primary);
+        return { container, internal, primary, send };
+      }
+
+      it('is possible only after a worker signalled that it is ready', () => {
+        const { container, primary } = createCluster();
+        primary.emit('message', { type: 'worker:online', workerId: 0, pid: 1 });
+        expect(container.canReload()).toBe(false);
+        primary.emit('message', { type: 'worker:listening', workerId: 0 });
+        expect(container.canReload()).toBe(true);
+        primary.connected = false;
+        expect(container.canReload()).toBe(false);
+      });
+
+      it('sends the environment and folder of the new release to the primary', async () => {
+        const { container, primary, send } = createCluster();
+        const done = container.reload({ env: { SECRET: 'two' }, cwd: '/new' });
+        const message = send.mock.calls[0][0];
+        expect(message).toMatchObject({ type: 'reload', cwd: '/new' });
+        expect(message.env).toMatchObject({ SECRET: 'two', ORKIFY_WORKERS: '2' });
+        expect(container.config).toMatchObject({ env: { SECRET: 'two' }, cwd: '/new' });
+        primary.emit('message', {
+          type: 'reload:complete',
+          results: [{ slotId: 0, status: 'success' }],
+        });
+        expect(await done).toBe(true);
+      });
+
+      it('sends no environment for a plain reload', async () => {
+        const { container, primary, send } = createCluster();
+        const done = container.reload();
+        expect(send).toHaveBeenCalledWith({ type: 'reload' });
+        primary.emit('message', {
+          type: 'reload:complete',
+          results: [
+            { slotId: 0, status: 'success' },
+            { slotId: 1, status: 'stale' },
+          ],
+        });
+        expect(await done).toBe(false);
+      });
+
+      it('fails right away when the primary exits', async () => {
+        const { container, internal, primary } = createCluster();
+        const done = container.reload();
+        internal.isShuttingDown = true; // no automatic respawn in this test
+        primary.emit('exit', 1, null);
+        await expect(done).rejects.toThrow('Cluster primary exited during reload');
+        expect(internal.isReloading).toBe(false);
+      });
     });
 
     it('cluster mode should not send IPC when isReloading is true', () => {

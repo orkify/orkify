@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   renameSync,
   rmSync,
@@ -110,20 +111,22 @@ export class DeployExecutor {
       await this.extract(tarPath, releaseDir);
       unlinkSync(tarPath);
 
-      // 2b. Write deploy metadata (used by restore to identify the current release)
+      // 2b. Detect Next.js for version skew protection
+      if (detectFramework(releaseDir) === 'nextjs') {
+        this.nextDeploymentId = nextDeploymentId(this.cmd.version, this.cmd.artifactId);
+      }
+
+      // 2c. Write deploy metadata (used by restore to identify the current release,
+      // and by a rollback to run it with its own deployment id)
       writeFileSync(
         join(releaseDir, DEPLOY_META_FILE),
         JSON.stringify({
           version: this.cmd.version,
           artifactId: this.cmd.artifactId,
+          nextDeploymentId: this.nextDeploymentId,
         }),
         'utf-8'
       );
-
-      // 2c. Detect Next.js for version skew protection
-      if (detectFramework(releaseDir) === 'nextjs') {
-        this.nextDeploymentId = nextDeploymentId(this.cmd.version, this.cmd.artifactId);
-      }
 
       // 3. Fetch secrets
       const secrets =
@@ -173,29 +176,37 @@ export class DeployExecutor {
       this.swapSymlink(currentLink, releaseDir);
 
       // 7. Reconcile processes
-      await this.reconcileProcesses(currentLink, secrets);
+      const failed = await this.reconcileProcesses(currentLink, secrets, this.nextDeploymentId);
+      let problem =
+        failed.length > 0 ? `New version failed to start: ${failed.join(', ')}` : undefined;
 
       // 8. Monitor crash window
-      if (!this.options.skipMonitor) {
+      if (!problem && !this.options.skipMonitor) {
         this.reportPhase('monitoring');
         const crashWindow = deployConfig.crashWindow ?? DEPLOY_CRASH_WINDOW_DEFAULT;
-        const healthy = await this.monitorCrashWindow(crashWindow);
-
-        if (!healthy) {
-          if (previousDir && existsSync(previousDir)) {
-            this.swapSymlink(currentLink, previousDir);
-            await this.reconcileProcesses(currentLink, secrets);
-            this.reportPhase('rolled_back', 'Workers crashed within monitoring window');
-            return {
-              success: false,
-              error: 'Workers crashed within monitoring window, rolled back',
-            };
-          } else {
-            const msg = 'Workers crashed and no previous version to rollback to';
-            this.reportPhase('failed', msg);
-            return { success: false, error: msg };
-          }
+        if (!(await this.monitorCrashWindow(crashWindow))) {
+          problem = 'Workers crashed within monitoring window';
         }
+      }
+
+      if (problem) {
+        if (!previousDir || !existsSync(previousDir)) {
+          const msg = `${problem} and no previous version to rollback to`;
+          this.reportPhase('failed', msg);
+          return { success: false, error: msg };
+        }
+
+        this.swapSymlink(currentLink, previousDir);
+        const stuck = await this.reconcileProcesses(
+          currentLink,
+          secrets,
+          this.readDeploymentId(previousDir)
+        );
+        if (stuck.length > 0) {
+          problem += `; previous version failed to reload: ${stuck.join(', ')}`;
+        }
+        this.reportPhase('rolled_back', problem);
+        return { success: false, error: `${problem}, rolled back` };
       }
 
       // 9. Success — health checks are now handled per-process during reconcile/reload
@@ -377,10 +388,24 @@ export class DeployExecutor {
     });
   }
 
+  /** The `NEXT_DEPLOYMENT_ID` a release was built with, if it is known. */
+  private readDeploymentId(releaseDir: string): string | undefined {
+    try {
+      const meta = JSON.parse(readFileSync(join(releaseDir, DEPLOY_META_FILE), 'utf-8')) as {
+        nextDeploymentId?: string;
+      };
+      return meta.nextDeploymentId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Returns the names of processes that could not be reloaded. */
   private async reconcileProcesses(
     currentLink: string,
-    secrets: Record<string, string>
-  ): Promise<void> {
+    secrets: Record<string, string>,
+    deploymentId: string | undefined
+  ): Promise<string[]> {
     const fileConfig = getOrkifyConfig(currentLink);
     if (!fileConfig?.processes?.length) {
       throw new Error('No processes defined in orkify.yml');
@@ -399,8 +424,8 @@ export class DeployExecutor {
     const runtimeEnv: Record<string, string> = { NODE_ENV: 'production', ...secrets };
 
     // Pass NEXT_DEPLOYMENT_ID to runtime for version skew protection
-    if (this.nextDeploymentId && !runtimeEnv.NEXT_DEPLOYMENT_ID) {
-      runtimeEnv.NEXT_DEPLOYMENT_ID = this.nextDeploymentId;
+    if (deploymentId && !runtimeEnv.NEXT_DEPLOYMENT_ID) {
+      runtimeEnv.NEXT_DEPLOYMENT_ID = deploymentId;
     }
 
     const result = await this.orchestrator.reconcile(resolvedConfigs, runtimeEnv);
@@ -414,6 +439,10 @@ export class DeployExecutor {
     if (result.deleted.length > 0) {
       console.log(`[deploy] Deleted: ${result.deleted.join(', ')}`);
     }
+    if (result.failed.length > 0) {
+      console.error(`[deploy] Failed to reload: ${result.failed.join(', ')}`);
+    }
+    return result.failed;
   }
 
   private cleanupOldReleases(releasesDir: string, keep: number, preserveDir: null | string): void {

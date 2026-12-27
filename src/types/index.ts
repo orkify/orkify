@@ -384,6 +384,15 @@ export interface ReconcileResult {
   started: string[];
   reloaded: string[];
   deleted: string[];
+  /** Reload failed: at least one worker still runs the previous code. */
+  failed: string[];
+}
+
+/** Settings that can change on a running process without a full restart. */
+export interface ReloadUpdate {
+  env: Record<string, string>;
+  cwd: string;
+  framework?: ProcessConfig['framework'];
 }
 
 export interface TelemetryPayload {

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
 import {
   DEFAULT_LOG_MAX_AGE,
@@ -14,6 +14,7 @@ import {
   ExecMode,
   KILL_TIMEOUT,
 } from '../../src/constants.js';
+import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
 import { Orchestrator } from '../../src/daemon/Orchestrator.js';
 
 describe('Orchestrator.reconcile', () => {
@@ -241,4 +242,165 @@ describe('Orchestrator.reconcile', () => {
       await orkify.shutdown();
     }
   }, 15000);
+
+  // No child processes here: only which path is chosen and what is handed over
+  describe('reload or restart', () => {
+    beforeEach(() => {
+      vi.spyOn(ManagedProcess.prototype, 'start').mockResolvedValue();
+      vi.spyOn(ManagedProcess.prototype, 'stop').mockResolvedValue();
+      vi.spyOn(ManagedProcess.prototype, 'canReload').mockReturnValue(true);
+      vi.spyOn(ManagedProcess.prototype, 'reload').mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** What orkify.yml looks like when only the required fields are written. */
+    function minimal(overrides: Record<string, unknown> = {}): ProcessConfig {
+      return { name: 'api', script: scriptPath, cwd: tempDir, ...overrides } as ProcessConfig;
+    }
+
+    async function deployTwice(first: ProcessConfig, second: ProcessConfig) {
+      const orkify = new Orchestrator();
+      await orkify.reconcile([first]);
+      return orkify.reconcile([second]);
+    }
+
+    it('reloads when omitted fields equal their defaults', async () => {
+      const result = await deployTwice(minimal(), minimal());
+      expect(result).toEqual({ started: [], reloaded: ['api'], deleted: [], failed: [] });
+    });
+
+    it('reloads with workerCount 0, which runs as one worker per CPU core', async () => {
+      const result = await deployTwice(minimal({ workerCount: 0 }), minimal({ workerCount: 0 }));
+      expect(result.reloaded).toEqual(['api']);
+    });
+
+    it('treats workerCount 0 and the same explicit number as equal', async () => {
+      const result = await deployTwice(
+        minimal({ workerCount: 0 }),
+        minimal({ workerCount: cpus().length })
+      );
+      expect(result.reloaded).toEqual(['api']);
+    });
+
+    it('treats a key left empty in YAML as omitted', async () => {
+      const result = await deployTwice(minimal(), minimal({ port: null, healthCheck: null }));
+      expect(result.reloaded).toEqual(['api']);
+    });
+
+    it.each([
+      ['workerCount', { workerCount: 3 }],
+      ['reloadRetries', { reloadRetries: 1 }],
+      ['killTimeout', { killTimeout: 1234 }],
+      ['nodeArgs', { nodeArgs: ['--max-old-space-size=512'] }],
+      ['healthCheck', { healthCheck: '/health' }],
+      ['port', { port: 4000 }],
+      ['logMaxFiles', { logMaxFiles: 3 }],
+      ['the PORT variable', { env: { PORT: '4000' } }],
+    ])('restarts when %s changes', async (_name, change) => {
+      const result = await deployTwice(minimal(), minimal(change));
+      expect(result.started).toEqual(['api']);
+      expect(ManagedProcess.prototype.reload).not.toHaveBeenCalled();
+    });
+
+    it('restarts a watched cluster, whose watcher is tied to the old release', async () => {
+      const watched = minimal({ workerCount: 2, watch: true });
+      expect((await deployTwice(watched, watched)).started).toEqual(['api']);
+    });
+
+    it('restarts a process that cannot be reloaded', async () => {
+      vi.mocked(ManagedProcess.prototype.canReload).mockReturnValue(false);
+      const result = await deployTwice(minimal(), minimal());
+      expect(result.started).toEqual(['api']);
+      expect(ManagedProcess.prototype.reload).not.toHaveBeenCalled();
+    });
+
+    it('hands the new environment and folder to the reload', async () => {
+      const orkify = new Orchestrator();
+      await orkify.reconcile([minimal()], { SECRET: 'one', OLD: 'x' });
+      await orkify.reconcile([minimal({ env: { A: 'b' } })], { SECRET: 'two' });
+      expect(ManagedProcess.prototype.reload).toHaveBeenCalledWith(
+        expect.objectContaining({ env: { A: 'b', SECRET: 'two' }, cwd: tempDir })
+      );
+    });
+
+    it('keeps the generated Server Actions key of a Next.js app, unless one is set', async () => {
+      const KEY = 'NEXT_SERVER_ACTIONS_ENCRYPTION_KEY';
+      const orkify = new Orchestrator();
+      const config = minimal({ framework: 'nextjs' });
+      await orkify.reconcile([config]);
+      const generated = orkify.getProcessByName('api')?.config.env[KEY];
+      expect(generated).toMatch(/^[0-9a-f]{64}$/);
+
+      await orkify.reconcile([config]);
+      expect(ManagedProcess.prototype.reload).toHaveBeenLastCalledWith(
+        expect.objectContaining({ env: { [KEY]: generated } })
+      );
+      await orkify.reconcile([config], { [KEY]: 'own' });
+      expect(ManagedProcess.prototype.reload).toHaveBeenLastCalledWith(
+        expect.objectContaining({ env: { [KEY]: 'own' } })
+      );
+    });
+
+    it.each(['is incomplete', 'throws'])(
+      'reports a failure and no "reloaded" event when the reload %s',
+      async (how) => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const reload = vi.mocked(ManagedProcess.prototype.reload);
+        if (how === 'throws') reload.mockRejectedValue(new Error('Reload timeout'));
+        else reload.mockResolvedValue(false);
+
+        const orkify = new Orchestrator();
+        const completed = vi.fn();
+        orkify.on('reload:complete', completed);
+        await orkify.reconcile([minimal()]);
+        const result = await orkify.reconcile([minimal()]);
+        expect(result).toEqual({ started: [], reloaded: [], deleted: [], failed: ['api'] });
+        expect(completed).not.toHaveBeenCalled();
+      }
+    );
+
+    it('forwards worker events, which the deploy watches for crashes', async () => {
+      const orkify = new Orchestrator();
+      await orkify.reconcile([minimal()]);
+      const container = orkify.getProcessByName('api');
+      const onExit = vi.fn();
+      const onReady = vi.fn();
+      orkify.on('worker:exit', onExit);
+      orkify.on('worker:ready', onReady);
+      container?.emit('worker:ready', 1);
+      container?.emit('worker:exit', { workerId: 1, code: 1, signal: null });
+      expect(onReady).toHaveBeenCalledWith({ processName: 'api', workerId: 1 });
+      expect(onExit).toHaveBeenCalledWith(
+        expect.objectContaining({ processName: 'api', workerId: 1, code: 1 })
+      );
+    });
+
+    it('restart, reload and down keep going when one process fails', async () => {
+      const onError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const orkify = new Orchestrator();
+      await orkify.reconcile([minimal(), minimal({ name: 'other' })]);
+      const restart = vi.spyOn(ManagedProcess.prototype, 'restart').mockResolvedValue();
+      const fail = new Error('nope');
+
+      restart.mockRejectedValueOnce(fail);
+      expect((await orkify.restart('all')).map((p) => p.name)).toEqual(['other']);
+      vi.mocked(ManagedProcess.prototype.reload).mockRejectedValueOnce(fail);
+      expect((await orkify.reload('all')).map((p) => p.name)).toEqual(['other']);
+      vi.mocked(ManagedProcess.prototype.stop).mockRejectedValueOnce(fail);
+      expect((await orkify.down('all')).map((p) => p.name)).toEqual(['other']);
+      expect(onError).toHaveBeenCalledTimes(3);
+    });
+
+    it('leaves the running process alone when the new script is missing', async () => {
+      const orkify = new Orchestrator();
+      await orkify.reconcile([minimal()]);
+      await expect(orkify.reconcile([minimal({ script: 'missing.js' })])).rejects.toThrow(
+        'Script not found'
+      );
+      expect(orkify.getProcessByName('api')).toBeDefined();
+    });
+  });
 });

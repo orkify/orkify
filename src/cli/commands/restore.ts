@@ -2,7 +2,12 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DeployRestorePayload, ProcessInfo, RestorePayload } from '../../types/index.js';
+import type {
+  DeployRestorePayload,
+  ProcessInfo,
+  ReconcileResult,
+  RestorePayload,
+} from '../../types/index.js';
 import {
   DEPLOY_META_FILE,
   IPC_DEPLOY_TIMEOUT,
@@ -50,13 +55,17 @@ export const restoreCommand = new Command('restore')
 
               if (response.success) {
                 const data = response.data as
-                  | { deployed: boolean; version: number }
-                  | { started: string[]; reloaded: string[]; deleted: string[] };
+                  ReconcileResult | { deployed: boolean; version: number };
 
                 if ('deployed' in data) {
                   console.log(chalk.green(`✓ Deployed version ${data.version} from remote`));
                 } else {
-                  const count = data.started.length + data.reloaded.length;
+                  for (const name of data.failed) {
+                    console.error(
+                      chalk.red(`✗ ${name} failed to reload, still running the previous version`)
+                    );
+                  }
+                  const count = data.started.length + data.reloaded.length + data.failed.length;
                   if (count === 0) {
                     console.log(chalk.gray('No processes to restore'));
                   } else {

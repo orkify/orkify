@@ -43,27 +43,12 @@ export class Orchestrator extends EventEmitter {
     this.startedAt = Date.now();
   }
 
-  async up(payload: UpPayload): Promise<ProcessInfo> {
+  /** Resolve a payload to the config a process runs with, defaults included. */
+  private buildConfig(payload: UpPayload): ProcessConfig {
     const script = resolve(payload.cwd || process.cwd(), payload.script);
 
     if (!existsSync(script)) {
       throw new Error(`Script not found: ${script}`);
-    }
-
-    const name = payload.name || basename(script, '.js');
-
-    // Check if process with same name exists
-    if (this.nameToId.has(name)) {
-      // Safe: .has() guard above guarantees a defined value
-      const existingId = this.nameToId.get(name) as number;
-      const existing = this.processes.get(existingId);
-      // Allow re-using the name if the existing process is stopped
-      if (existing && !existing.isRunning()) {
-        this.processes.delete(existingId);
-        this.nameToId.delete(name);
-      } else {
-        throw new Error(`Process "${name}" already exists`);
-      }
     }
 
     const rawWorkers = payload.workers ?? DEFAULT_WORKERS;
@@ -71,8 +56,8 @@ export class Orchestrator extends EventEmitter {
     const execMode = workerCount > 1 ? ExecMode.CLUSTER : ExecMode.FORK;
     const cwd = payload.cwd || process.cwd();
 
-    const config: ProcessConfig = {
-      name,
+    return {
+      name: payload.name || basename(script, '.js'),
       script,
       cwd,
       workerCount,
@@ -97,6 +82,25 @@ export class Orchestrator extends EventEmitter {
       cron: payload.cron,
       framework: payload.framework ?? detectFramework(cwd),
     };
+  }
+
+  async up(payload: UpPayload): Promise<ProcessInfo> {
+    const config = this.buildConfig(payload);
+    const { name } = config;
+
+    // Check if process with same name exists
+    if (this.nameToId.has(name)) {
+      // Safe: .has() guard above guarantees a defined value
+      const existingId = this.nameToId.get(name) as number;
+      const existing = this.processes.get(existingId);
+      // Allow re-using the name if the existing process is stopped
+      if (existing && !existing.isRunning()) {
+        this.processes.delete(existingId);
+        this.nameToId.delete(name);
+      } else {
+        throw new Error(`Process "${name}" already exists`);
+      }
+    }
 
     // Auto-generate a stable encryption key for Next.js Server Actions
     if (config.framework === 'nextjs' && !config.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY) {
@@ -348,7 +352,7 @@ export class Orchestrator extends EventEmitter {
     configs: ProcessConfig[],
     env?: Record<string, string>
   ): Promise<ReconcileResult> {
-    const result: ReconcileResult = { started: [], reloaded: [], deleted: [] };
+    const result: ReconcileResult = { started: [], reloaded: [], deleted: [], failed: [] };
 
     // Build name→config maps
     const targetByName = new Map<string, ProcessConfig>();
@@ -395,30 +399,73 @@ export class Orchestrator extends EventEmitter {
         framework: config.framework,
       };
 
-      if (!runningNames.has(config.name)) {
+      const existing = this.getProcessByName(config.name);
+      if (!existing) {
         // New process
         await this.up(payload);
         result.started.push(config.name);
+        continue;
+      }
+
+      // Compare what would run, not what the file says: `workerCount: 0` and
+      // omitted fields only match the running process once they are resolved.
+      const target = this.buildConfig(payload);
+      if (this.needsRestart(existing, target)) {
+        await this.delete(config.name);
+        await this.up(payload);
+        result.started.push(config.name);
+      } else if (await this.reloadInto(existing, target)) {
+        result.reloaded.push(config.name);
       } else {
-        const existing = this.getProcessByName(config.name);
-        if (existing && this.configChanged(existing.config, config)) {
-          // Config changed — full restart
-          await this.delete(config.name);
-          await this.up(payload);
-          result.started.push(config.name);
-        } else {
-          // Config unchanged — zero-downtime reload
-          await this.reload(config.name);
-          result.reloaded.push(config.name);
-        }
+        result.failed.push(config.name);
       }
     }
 
     return result;
   }
 
+  /** Zero-downtime reload into a new release. Returns false if it failed. */
+  private async reloadInto(container: ManagedProcess, target: ProcessConfig): Promise<boolean> {
+    const processName = container.config.name;
+    const processId = container.id;
+    const env = { ...target.env };
+
+    // Generated in up(), so it is not part of the target config
+    const actionsKey = container.config.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY;
+    if (target.framework === 'nextjs' && actionsKey && !env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY) {
+      env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY = actionsKey;
+    }
+
+    this.emit('reload:start', { processName, processId });
+    try {
+      const complete = await this.gracefulManager.reload(container, {
+        env,
+        cwd: target.cwd,
+        framework: target.framework,
+      });
+      if (complete) this.emit('reload:complete', { processName, processId });
+      return complete;
+    } catch (err) {
+      console.error(`Failed to reload process "${processName}":`, (err as Error).message);
+      return false;
+    }
+  }
+
+  private needsRestart(container: ManagedProcess, target: ProcessConfig): boolean {
+    const running = container.config;
+    return (
+      !container.canReload() ||
+      // The port is bound by the primary and cached for cron and health checks
+      running.env.PORT !== target.env.PORT ||
+      // The file watcher is tied to the old release directory
+      (target.watch && target.execMode === ExecMode.CLUSTER) ||
+      this.configChanged(running, target)
+    );
+  }
+
   private configChanged(running: ProcessConfig, target: ProcessConfig): boolean {
-    // Compare config fields that matter (ignore env and cwd which vary between deploys)
+    // Compare config fields that matter (env and cwd vary between deploys
+    // and are applied by the reload)
     const keys: (keyof ProcessConfig)[] = [
       'script',
       'workerCount',
@@ -435,11 +482,15 @@ export class Orchestrator extends EventEmitter {
       'minUptime',
       'restartDelay',
       'restartOnMemory',
+      'logMaxSize',
+      'logMaxFiles',
+      'logMaxAge',
     ];
 
     for (const key of keys) {
-      const a = running[key];
-      const b = target[key];
+      // A key left empty in YAML is null
+      const a = running[key] ?? undefined;
+      const b = target[key] ?? undefined;
       if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length || a.some((v, i) => v !== b[i])) return true;
       } else if (a !== b) {
