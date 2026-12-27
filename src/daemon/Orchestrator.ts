@@ -455,6 +455,9 @@ export class Orchestrator extends EventEmitter {
     const running = container.config;
     return (
       !container.canReload() ||
+      // Rolling into a new release is not reliable on Windows: the reload fails
+      // and the deploy is rolled back. A full restart works.
+      (process.platform === 'win32' && target.execMode === ExecMode.CLUSTER) ||
       // The port is bound by the primary and cached for cron and health checks
       running.env.PORT !== target.env.PORT ||
       // The file watcher is tied to the old release directory

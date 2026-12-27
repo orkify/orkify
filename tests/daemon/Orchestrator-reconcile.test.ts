@@ -16,6 +16,7 @@ import {
 } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
 import { Orchestrator } from '../../src/daemon/Orchestrator.js';
+import { allAppsReady } from './wait-for.js';
 
 describe('Orchestrator.reconcile', () => {
   let tempDir: string;
@@ -87,7 +88,7 @@ describe('Orchestrator.reconcile', () => {
     try {
       // Start an initial process
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       // Reconcile with the same config
       const result = await orkify.reconcile([makeConfig('api')]);
@@ -106,7 +107,7 @@ describe('Orchestrator.reconcile', () => {
     try {
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
       await orkify.up({ script: scriptPath, name: 'old-worker', workers: 1, cwd: tempDir });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       // Reconcile with only 'api' — 'old-worker' should be deleted
       const result = await orkify.reconcile([makeConfig('api')]);
@@ -123,7 +124,7 @@ describe('Orchestrator.reconcile', () => {
 
     try {
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       // Reconcile with a different script — should delete + re-up
       const result = await orkify.reconcile([makeConfig('api', { script: scriptPath2 })]);
@@ -141,7 +142,7 @@ describe('Orchestrator.reconcile', () => {
 
     try {
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       const result = await orkify.reconcile([]);
 
@@ -178,7 +179,7 @@ describe('Orchestrator.reconcile', () => {
         cwd: tempDir,
         cron: [{ schedule: '*/5 * * * *', path: '/api/cron/check' }],
       });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       const result = await orkify.reconcile([
         makeConfig('api', { cron: [{ schedule: '*/10 * * * *', path: '/api/cron/check' }] }),
@@ -196,7 +197,7 @@ describe('Orchestrator.reconcile', () => {
     try {
       const cron = [{ schedule: '*/5 * * * *', path: '/api/cron/check' }];
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir, cron });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       const result = await orkify.reconcile([makeConfig('api', { cron })]);
 
@@ -211,7 +212,7 @@ describe('Orchestrator.reconcile', () => {
 
     try {
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       const result = await orkify.reconcile([
         makeConfig('api', { cron: [{ schedule: '*/5 * * * *', path: '/health' }] }),
@@ -229,7 +230,7 @@ describe('Orchestrator.reconcile', () => {
     try {
       const cron = [{ schedule: '*/5 * * * *', path: '/api/cron/check' }];
       await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir, cron });
-      await new Promise((r) => setTimeout(r, 500));
+      await allAppsReady(orkify);
 
       const result = await orkify.reconcile([
         makeConfig('api', {
@@ -315,6 +316,18 @@ describe('Orchestrator.reconcile', () => {
       const result = await deployTwice(minimal(), minimal());
       expect(result.started).toEqual(['api']);
       expect(ManagedProcess.prototype.reload).not.toHaveBeenCalled();
+    });
+
+    it('restarts a cluster on Windows, where rolling into a new release fails', async () => {
+      const original = process.platform;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      try {
+        const cluster = minimal({ workerCount: 2 });
+        expect((await deployTwice(cluster, cluster)).started).toEqual(['api']);
+        expect(ManagedProcess.prototype.reload).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(process, 'platform', { value: original });
+      }
     });
 
     it('hands the new environment and folder to the reload', async () => {

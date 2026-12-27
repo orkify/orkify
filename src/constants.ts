@@ -25,7 +25,7 @@ function getSocketPath(): string {
 export const SOCKET_PATH = getSocketPath();
 
 // Timeouts (in milliseconds)
-export const DAEMON_STARTUP_TIMEOUT = 5000;
+export const DAEMON_STARTUP_TIMEOUT = 15000;
 export const KILL_TIMEOUT = 5000;
 export const LAUNCH_TIMEOUT = 30_000;
 export const IPC_CONNECT_TIMEOUT = 3000;
@@ -101,6 +101,21 @@ export type IPCMessageTypeType = (typeof IPCMessageType)[keyof typeof IPCMessage
 // Metrics probe — injected into child processes via --import data URL.
 // Wrapped in try/catch so a probe failure never crashes the child process.
 const METRICS_PROBE_SRC = `
+try {
+  // When a cluster worker is told to stop taking connections, Node closes the
+  // ones it considers idle. That includes connections accepted a moment ago
+  // whose request has not been read yet (seen on Node 26): the client gets
+  // ECONNRESET during a rolling reload. Wait briefly so those can be read.
+  if (process.env.ORKIFY_CLUSTER_MODE === "true") {
+    const { Server } = await import("node:http");
+    const _closeIdle = Server.prototype.closeIdleConnections;
+    if (typeof _closeIdle === "function") {
+      Server.prototype.closeIdleConnections = function () {
+        setTimeout(() => _closeIdle.call(this), 50);
+      };
+    }
+  }
+} catch {}
 try {
   if (typeof process.send === "function") {
     // Buffer IPC cache messages globally BEFORE any await so that snapshots

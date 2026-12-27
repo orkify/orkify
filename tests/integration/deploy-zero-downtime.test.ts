@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ORKIFY_CONFIG_FILE } from '../../src/constants.js';
 import { createTarball } from '../../src/deploy/tarball.js';
-import { BIN } from './setup.js';
+import { BIN, IS_WINDOWS } from './setup.js';
 import { orkify, sleep } from './test-utils.js';
 
-const PORT = 4210;
-const NEW_PORT = 4211;
+const PORT = 4320;
+const NEW_PORT = 4321;
 const APP_NAME = 'zero-downtime-test';
 
 interface Info {
@@ -117,6 +117,11 @@ function startTraffic(): () => Promise<Array<Info | null>> {
   };
 }
 
+// On Windows a deploy restarts the app, so requests may fail in between
+const expectNoFailedRequests = (answers: Array<Info | null>) => {
+  if (!IS_WINDOWS) expect(answers.filter((a) => a === null)).toEqual([]);
+};
+
 describe('Deploy without downtime', () => {
   const tempDirs: string[] = [];
   const sockets: Agent[] = [];
@@ -208,8 +213,8 @@ describe('Deploy without downtime', () => {
 
     expect(output).toContain('Deploy complete');
     expect(answers.length).toBeGreaterThan(50);
-    expect(answers.filter((a) => a === null)).toEqual([]);
-    expect(new Set(answers.map((a) => a?.version))).toEqual(new Set(['v1', 'v2']));
+    expectNoFailedRequests(answers);
+    expect(new Set(answers.flatMap((a) => a?.version ?? []))).toEqual(new Set(['v1', 'v2']));
   }, 60000);
 
   it('runs the new release with its own folder, secrets and deployment id', async () => {
@@ -235,9 +240,11 @@ describe('Deploy without downtime', () => {
     const answers = await stop();
 
     expect(output).not.toContain('Deploy complete');
-    expect(output).toContain('New version failed to start');
+    expect(output).toContain(
+      IS_WINDOWS ? 'Workers crashed within monitoring window' : 'New version failed to start'
+    );
     expect(output).toContain('rolled back');
-    expect(answers.filter((a) => a === null)).toEqual([]);
+    expectNoFailedRequests(answers);
 
     const workers = await allWorkers(2);
     expect(workers.map((w) => [w.worker, w.version, w.cwdVersion])).toEqual([
@@ -277,7 +284,7 @@ describe('Deploy without downtime', () => {
       const answers = await stop();
 
       expect(output).toContain('Deploy complete');
-      expect(answers.filter((a) => a === null)).toEqual([]);
+      expectNoFailedRequests(answers);
       const workers = await allWorkers(cpus().length);
       expect(workers).toHaveLength(cpus().length);
       expect(new Set(workers.map((w) => w.version))).toEqual(new Set(['v7']));

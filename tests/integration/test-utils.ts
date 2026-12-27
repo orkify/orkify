@@ -1,7 +1,10 @@
 import { execSync, spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { get } from 'node:http';
+import { createServer } from 'node:net';
 import { homedir, platform, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { expect, vi } from 'vitest';
 
 const BIN = join(process.cwd(), 'bin', 'orkify');
 
@@ -105,17 +108,47 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Poll until `check` stops throwing. Use this instead of a fixed sleep before an assertion. */
+export function eventually<T>(check: () => Promise<T> | T, timeout = 15_000): Promise<T> {
+  return vi.waitFor(check, { timeout, interval: 50 });
+}
+
+/** Wait until a port can be bound again. */
+export async function waitForPortFree(port: number, host = '127.0.0.1'): Promise<void> {
+  await eventually(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const server = createServer();
+        server.once('error', reject);
+        server.listen(port, host, () => server.close(() => resolve()));
+      })
+  );
+}
+
+/** Wait until a file contains `text`; returns its content. */
+export function waitForFileText(file: string, text: string, offset = 0): Promise<string> {
+  return eventually(() => {
+    const content = readFileSync(file, 'utf-8').slice(offset);
+    expect(content).toContain(text);
+    return content;
+  });
+}
+
 /**
- * HTTP GET request helper
+ * HTTP GET on a connection of its own. `fetch` reuses connections, and a reused
+ * one always reaches the same cluster worker. Status 0 means no answer.
  */
-export async function httpGet(url: string): Promise<{ status: number; body: string }> {
-  try {
-    const response = await fetch(url);
-    const body = await response.text();
-    return { status: response.status, body };
-  } catch {
-    return { status: 0, body: '' };
-  }
+export function httpGet(url: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve) => {
+    const failed = () => resolve({ status: 0, body: '' });
+    get(url, { agent: false }, (res) => {
+      let body = '';
+      res.setEncoding('utf-8');
+      res.on('data', (chunk) => (body += chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      res.on('error', failed);
+    }).on('error', failed);
+  });
 }
 
 /**

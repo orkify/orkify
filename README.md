@@ -918,7 +918,7 @@ Pack → [Upload] → Extract → Install → Build → Reconcile → Monitor �
 On deploy (both local and remote), orkify **reconciles** running processes against the `processes` in `orkify.yml`:
 
 - **New processes** are started
-- **Unchanged processes** get a zero-downtime reload in cluster mode, with the new release's environment variables and secrets. In fork mode (one worker) they are restarted
+- **Unchanged processes** get a zero-downtime reload in cluster mode, with the new release's environment variables and secrets. In fork mode (one worker) and on Windows they are restarted
 - **Changed processes** (different script, worker count, port, etc.) are replaced, as are cluster processes that never report that they are ready
 - **Removed processes** are stopped
 
