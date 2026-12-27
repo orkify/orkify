@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
 import { ExecMode, ProcessStatus } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
+import { appReady, eventually } from './wait-for.js';
 
 describe('ManagedProcess', () => {
   let tempDir: string;
@@ -65,7 +66,7 @@ describe('ManagedProcess', () => {
       await container.start();
 
       // Wait for process to be running
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       const runningInfo = container.getInfo();
       expect(runningInfo.status).toBe(ProcessStatus.ONLINE);
@@ -80,7 +81,7 @@ describe('ManagedProcess', () => {
       const container = new ManagedProcess(0, createConfig());
 
       await container.start();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       await container.stop();
 
@@ -98,7 +99,7 @@ describe('ManagedProcess', () => {
       const container = new ManagedProcess(0, createConfig());
 
       await container.start();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       expect(container.isRunning()).toBe(true);
       expect(container.getWorkerCount()).toBe(1);
@@ -110,7 +111,7 @@ describe('ManagedProcess', () => {
       const container = new ManagedProcess(0, createConfig());
 
       await container.start();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       await container.stop();
 
@@ -136,12 +137,11 @@ describe('ManagedProcess', () => {
 
       await container.start();
 
-      // Wait enough time for crash + restart cycle(s)
-      await new Promise((resolve) => setTimeout(resolve, 800));
-
-      const info = container.getInfo();
-      expect(info.workers[0].crashes).toBeGreaterThanOrEqual(1);
-      expect(info.workers[0].restarts).toBeGreaterThanOrEqual(1);
+      await eventually(() => {
+        const info = container.getInfo();
+        expect(info.workers[0].crashes).toBeGreaterThanOrEqual(1);
+        expect(info.workers[0].restarts).toBeGreaterThanOrEqual(1);
+      });
 
       await container.stop();
     }, 10000);
@@ -150,7 +150,7 @@ describe('ManagedProcess', () => {
       const container = new ManagedProcess(0, createConfig());
 
       await container.start();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       await container.stop();
 
@@ -176,15 +176,14 @@ describe('ManagedProcess', () => {
       await container.start();
 
       // Let it crash and accumulate crashes/restarts
-      await new Promise((resolve) => setTimeout(resolve, 800));
-
-      const infoBefore = container.getInfo();
-      expect(infoBefore.workers[0].crashes).toBeGreaterThanOrEqual(1);
+      await eventually(() => {
+        expect(container.getInfo().workers[0].crashes).toBeGreaterThanOrEqual(1);
+      });
 
       // Now restart with the healthy script (resets counters)
       container.config.script = scriptPath;
       await container.restart();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       const infoAfter = container.getInfo();
       expect(infoAfter.workers[0].crashes).toBe(0);
@@ -345,8 +344,10 @@ describe('ManagedProcess', () => {
       writeFileSync(
         memScript,
         `
-        const chunks = [];
-        setInterval(() => chunks.push(Buffer.alloc(5 * 1024 * 1024)), 200);
+        // Keep writing to all of it: untouched memory is not resident, and the
+        // system swaps it out when memory is short
+        const chunk = Buffer.alloc(80 * 1024 * 1024);
+        setInterval(() => chunk.fill(Math.random() * 256), 100);
         const http = require('http');
         const server = http.createServer((req, res) => res.end('ok'));
         server.listen(0, () => { if (process.send) process.send('ready'); });
@@ -375,12 +376,11 @@ describe('ManagedProcess', () => {
       expect(data.memory).toBeGreaterThan(50 * 1024 * 1024);
       expect(data.limit).toBe(50 * 1024 * 1024);
 
-      // Wait for restart to complete
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      const info = container.getInfo();
-      expect(info.workers[0].restarts).toBeGreaterThanOrEqual(1);
-      expect(info.status).toBe(ProcessStatus.ONLINE);
+      await eventually(() => {
+        const info = container.getInfo();
+        expect(info.workers[0].restarts).toBeGreaterThanOrEqual(1);
+        expect(info.status).toBe(ProcessStatus.ONLINE);
+      });
 
       await container.stop();
     }, 30000);
@@ -390,8 +390,10 @@ describe('ManagedProcess', () => {
       writeFileSync(
         memScript,
         `
-        const chunks = [];
-        setInterval(() => chunks.push(Buffer.alloc(5 * 1024 * 1024)), 200);
+        // Keep writing to all of it: untouched memory is not resident, and the
+        // system swaps it out when memory is short
+        const chunk = Buffer.alloc(80 * 1024 * 1024);
+        setInterval(() => chunk.fill(Math.random() * 256), 100);
         const http = require('http');
         const server = http.createServer((req, res) => res.end('ok'));
         server.listen(0, () => { if (process.send) process.send('ready'); });
@@ -414,14 +416,13 @@ describe('ManagedProcess', () => {
       await container.start();
       await memoryRestartPromise;
 
-      // Wait for restart to complete
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      const info = container.getInfo();
       // Memory restart should increment restarts
-      expect(info.workers[0].restarts).toBeGreaterThanOrEqual(1);
+      await eventually(() => {
+        expect(container.getInfo().workers[0].restarts).toBeGreaterThanOrEqual(1);
+      });
+      await appReady(container);
       // Memory restart should NOT increment crashes
-      expect(info.workers[0].crashes).toBe(0);
+      expect(container.getInfo().workers[0].crashes).toBe(0);
 
       await container.stop();
     }, 30000);

@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { IS_WINDOWS } from './setup.js';
 import {
+  eventually,
   httpGet,
   orkify,
-  sleep,
   waitForHttpReady,
   waitForProcessOnline,
   waitForProcessRemoved,
@@ -75,8 +75,11 @@ describe('Graceful Shutdown', () => {
       .then((data) => ({ completed: data.completed, error: null }))
       .catch((err) => ({ completed: false, error: err.cause?.code || err.code }));
 
-    // Give it time to start
-    await sleep(200);
+    // Wait until the app is working on it
+    await eventually(async () => {
+      const { body } = await httpGet('http://localhost:3008/health');
+      expect(JSON.parse(body).active).toBe(1);
+    });
 
     // Stop the process while request is in flight
     orkify(`down ${appName}`);
@@ -124,7 +127,7 @@ describe('Auto-Restart on Crash', () => {
           res.end(JSON.stringify({ pid: process.pid, requests: requestCount }));
         });
 
-        server.listen(3017, () => {
+        server.listen(3055, () => {
 
         });
 
@@ -143,19 +146,19 @@ describe('Auto-Restart on Crash', () => {
     await waitForProcessOnline(appName);
 
     // Get initial PID
-    const { body: before } = await httpGet('http://localhost:3017/');
+    const { body: before } = await httpGet('http://localhost:3055/');
     const pidBefore = JSON.parse(before).pid;
     expect(pidBefore).toBeGreaterThan(0);
 
     // Trigger crash
-    await httpGet('http://localhost:3017/crash');
+    await httpGet('http://localhost:3055/crash');
 
     // Wait for auto-restart - process online AND HTTP ready
     await waitForProcessOnline(appName);
-    await waitForHttpReady('http://localhost:3017/');
+    await waitForHttpReady('http://localhost:3055/');
 
     // Should be back online with different PID
-    const { status, body: after } = await httpGet('http://localhost:3017/');
+    const { status, body: after } = await httpGet('http://localhost:3055/');
     expect(status).toBe(200);
 
     const pidAfter = JSON.parse(after).pid;
@@ -174,7 +177,7 @@ describe('Auto-Restart on Crash', () => {
     const restartsBefore = beforeMatch ? parseInt(beforeMatch[1], 10) : 0;
 
     // Trigger another crash
-    await httpGet('http://localhost:3017/crash');
+    await httpGet('http://localhost:3055/crash');
     await waitForProcessOnline(appName);
 
     // Restart counter should have incremented

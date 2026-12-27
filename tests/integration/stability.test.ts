@@ -35,7 +35,7 @@ describe('Graceful exit (code 0) behavior', () => {
           server.close(() => process.exit(0));
         }, 100);
       });
-      server.listen(3040, () => {});
+      server.listen(3050, () => {});
       process.on('SIGTERM', () => server.close(() => process.exit(0)));
     `
     );
@@ -44,7 +44,7 @@ describe('Graceful exit (code 0) behavior', () => {
     await waitForProcessOnline(appName);
 
     // Trigger the clean exit by making a request
-    await httpGet('http://localhost:3040/');
+    await httpGet('http://localhost:3050/');
 
     // Wait for the exit and potential restart
     await sleep(2000);
@@ -102,7 +102,7 @@ describe('Fork-mode reload messaging', () => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ pid: process.pid }));
       });
-      server.listen(3041, () => {});
+      server.listen(3051, () => {});
       process.on('SIGTERM', () => server.close(() => process.exit(0)));
     `
     );
@@ -148,7 +148,7 @@ describe('Daemon log resilience', () => {
         res.writeHead(200);
         res.end('ok');
       });
-      server.listen(3042, () => {});
+      server.listen(3052, () => {});
 
       // Produce continuous output
       const interval = setInterval(() => {
@@ -182,7 +182,7 @@ describe('Daemon log resilience', () => {
     await waitForProcessOnline(appName);
 
     // Verify the process is healthy
-    const { status: beforeStatus } = await httpGet('http://localhost:3042/');
+    const { status: beforeStatus } = await httpGet('http://localhost:3052/');
     expect(beforeStatus).toBe(200);
 
     // Make the log files read-only to trigger write errors
@@ -204,7 +204,7 @@ describe('Daemon log resilience', () => {
     expect(list).toContain('online');
 
     // The HTTP server should still respond
-    const { status: afterStatus } = await httpGet('http://localhost:3042/');
+    const { status: afterStatus } = await httpGet('http://localhost:3052/');
     expect(afterStatus).toBe(200);
 
     // Restore permissions for cleanup

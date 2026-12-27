@@ -2,7 +2,7 @@ import { execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
+import { eventually, httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
 
 const ROOT = process.cwd();
 const EXAMPLE_DIR = join(ROOT, 'examples', 'nextjs-isr');
@@ -97,15 +97,13 @@ describe('Next.js ISR Cache Handler (no cacheComponents)', () => {
     const { status } = await httpGet(`http://localhost:${PORT}/api/revalidate?path=/isr`);
     expect(status).toBe(200);
 
-    // Wait for invalidation to propagate across workers
-    await sleep(1000);
-
-    // Next request should get fresh content with a new timestamp
-    const { body: after } = await httpGet(`http://localhost:${PORT}/isr`);
-    const tsAfter = extractTimestamp(after);
-    expect(tsAfter).toBeTruthy();
-
-    expect(tsAfter).not.toBe(tsBefore);
+    // Fresh content with a new timestamp, once the workers know about it
+    await eventually(async () => {
+      const { body: after } = await httpGet(`http://localhost:${PORT}/isr`);
+      const tsAfter = extractTimestamp(after);
+      expect(tsAfter).toBeTruthy();
+      expect(tsAfter).not.toBe(tsBefore);
+    }, 10_000);
   }, 15_000);
 
   it('cache survives orkify reload', async () => {

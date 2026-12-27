@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
+import { eventually, httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
 
 const ROOT = process.cwd();
 const USE_CACHE_MODULE = pathToFileURL(join(ROOT, 'packages', 'next', 'dist', 'use-cache.js')).href;
@@ -166,13 +166,10 @@ describe('ISR Request Coalescing', () => {
     );
     expect(JSON.parse(refreshRes).ok).toBe(true);
 
-    // Wait for IPC propagation
-    await sleep(500);
-
-    // Should immediately serve the fresh content (lock cleared by set())
-    const { body } = await httpGet(`http://localhost:${PORT}/check?key=coalesce-test`);
-    const result = JSON.parse(body);
-    expect(result.hit).toBe(true);
-    expect(result.data).toBe('refreshed');
+    // Should serve the fresh content (lock cleared by set())
+    await eventually(async () => {
+      const { body } = await httpGet(`http://localhost:${PORT}/check?key=coalesce-test`);
+      expect(JSON.parse(body)).toMatchObject({ hit: true, data: 'refreshed' });
+    }, 8_000);
   }, 10_000);
 });

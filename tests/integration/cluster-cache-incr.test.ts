@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
+import { eventually, httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
 
 const ROOT = process.cwd();
 const CACHE_MODULE = pathToFileURL(join(ROOT, 'packages', 'cache', 'dist', 'index.js')).href;
@@ -73,7 +73,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 }
 
 describe('Cluster cache.incr', () => {
-  const PORT = 4220;
+  const PORT = 4330;
   const APP_NAME = 'test-cache-incr';
   let tempDir: string;
 
@@ -112,9 +112,10 @@ describe('Cluster cache.incr', () => {
     expect(workersHit.size).toBeGreaterThan(1);
 
     // Final counter equals exactly TOTAL — no lost updates, no double counts
-    await sleep(200); // allow last broadcast to apply on all workers
-    const { body } = await httpGet(`http://localhost:${PORT}/get?key=${key}`);
-    expect(JSON.parse(body).value).toBe(TOTAL);
+    await eventually(async () => {
+      const { body } = await httpGet(`http://localhost:${PORT}/get?key=${key}`);
+      expect(JSON.parse(body).value).toBe(TOTAL);
+    });
 
     // Returned values should be the integers 1..TOTAL (a permutation, since
     // concurrent requests can interleave). Any duplicates would mean a race.

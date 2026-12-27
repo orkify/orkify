@@ -98,7 +98,7 @@ describe('Error Handling', () => {
         res.writeHead(200);
         res.end('ok');
       });
-      server.listen(3031, () => {
+      server.listen(3053, () => {
 
       });
       process.on('SIGTERM', () => server.close(() => process.exit(0)));
@@ -112,7 +112,7 @@ describe('Error Handling', () => {
     await waitForProcessOnline('test-port-1');
 
     // Verify first app is running
-    const { status } = await httpGet('http://localhost:3031/');
+    const { status } = await httpGet('http://localhost:3053/');
     expect(status).toBe(200);
 
     // Start second app on same port - should start but crash due to EADDRINUSE
@@ -120,7 +120,7 @@ describe('Error Handling', () => {
     await sleep(2000);
 
     // First app should still be running
-    const { status: status1 } = await httpGet('http://localhost:3031/');
+    const { status: status1 } = await httpGet('http://localhost:3053/');
     expect(status1).toBe(200);
 
     // Second app should be in error state (crashed) or restarting

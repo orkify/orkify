@@ -14,7 +14,13 @@ import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { orkify, sleep, waitForHttpReady, waitForProcessOnline } from './test-utils.js';
+import {
+  orkify,
+  sleep,
+  waitForFileText,
+  waitForHttpReady,
+  waitForProcessOnline,
+} from './test-utils.js';
 
 describe('Log Rotation', () => {
   const appName = 'test-log-rotation';
@@ -161,13 +167,8 @@ describe('Log Rotation', () => {
 
     // Write a small log line that won't trigger rotation (stays under 1024 bytes)
     await fetch('http://localhost:3048/ping');
-    await sleep(500);
 
     // Verify the log file has new content written after the restart
-    const currentLog = join(logsDir, `${appName}.stdout.log`);
-    expect(existsSync(currentLog)).toBe(true);
-    const content = readFileSync(currentLog, 'utf8');
-    expect(content.length).toBeGreaterThan(0);
-    expect(content).toContain('PING');
+    await waitForFileText(join(logsDir, `${appName}.stdout.log`), 'PING');
   }, 30000);
 });

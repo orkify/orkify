@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
 import { ExecMode } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
+import { appReady } from './wait-for.js';
 
 describe('ManagedProcess edge cases', () => {
   let tempDir: string;
@@ -853,7 +854,7 @@ describe('ManagedProcess edge cases', () => {
     it('should SIGKILL a fork-mode process immediately', async () => {
       const container = new ManagedProcess(0, createConfig());
       await container.start();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await appReady(container);
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const internal = container as any;

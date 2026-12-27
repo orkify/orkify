@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { UpPayload } from '../../src/types/index.js';
 import { Orchestrator } from '../../src/daemon/Orchestrator.js';
 import { StateStore } from '../../src/state/StateStore.js';
+import { allAppsReady } from './wait-for.js';
 
 describe('Orchestrator edge cases', () => {
   let tempDir: string;
@@ -125,7 +126,7 @@ describe('Orchestrator edge cases', () => {
         });
 
         // Wait for processes to be running
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await allAppsReady(orchestrator);
 
         // Measure shutdown time
         const start = Date.now();
@@ -161,7 +162,7 @@ describe('Orchestrator edge cases', () => {
           cwd: tempDir,
         });
 
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await allAppsReady(orchestrator);
 
         // forceShutdown should be synchronous (no waiting for SIGTERM)
         const start = Date.now();
@@ -193,7 +194,7 @@ describe('Orchestrator edge cases', () => {
           env: { SECRET: 'supersecret', NODE_ENV: 'production' },
         });
 
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await allAppsReady(orchestrator);
 
         // Access the private stateStore to point it at our temp file
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -229,7 +230,7 @@ describe('Orchestrator edge cases', () => {
           env: { SECRET: 'supersecret', NODE_ENV: 'production' },
         });
 
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await allAppsReady(orchestrator);
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (orchestrator as any).stateStore = store;
@@ -261,11 +262,10 @@ describe('Orchestrator edge cases', () => {
       try {
         // Start a process
         await orchestrator.up(makePayload('reuse-name'));
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await allAppsReady(orchestrator);
 
         // Stop it (but don't delete)
         await orchestrator.down('reuse-name');
-        await new Promise((resolve) => setTimeout(resolve, 500));
 
         // Verify it's stopped but still in the list
         const list = orchestrator.list();

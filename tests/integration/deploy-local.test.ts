@@ -6,7 +6,7 @@ import { ORKIFY_CONFIG_FILE } from '../../src/constants.js';
 import { createTarball } from '../../src/deploy/tarball.js';
 import { httpGet, orkify, waitForHttpReady, waitForProcessOnline } from './test-utils.js';
 
-const PORT = '4200';
+const PORT = '4310';
 const APP_NAME = 'deploy-test';
 
 function makeAppJs(version: string): string {

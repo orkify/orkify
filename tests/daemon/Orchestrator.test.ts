@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig, UpPayload } from '../../src/types/index.js';
 import { ExecMode } from '../../src/constants.js';
 import { Orchestrator } from '../../src/daemon/Orchestrator.js';
+import { allAppsReady } from './wait-for.js';
 
 // Allow per-test mocking of cpus() for workers:0 tests
 vi.mock('node:os', async (importOriginal) => {
@@ -135,7 +136,7 @@ describe('Orchestrator', () => {
         await orkify.up(makePayload('stop-1'));
         await orkify.up(makePayload('stop-2'));
         await orkify.up(makePayload('stop-3'));
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         // Monkey-patch the 2nd container's stop() to throw
         const container2 = orkify.getProcessByName('stop-2');
@@ -175,7 +176,7 @@ describe('Orchestrator', () => {
         await orkify.up(makePayload('del-1'));
         await orkify.up(makePayload('del-2'));
         await orkify.up(makePayload('del-3'));
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         // Monkey-patch the 2nd container's stop() to throw
         const container2 = orkify.getProcessByName('del-2');
@@ -279,7 +280,7 @@ describe('Orchestrator', () => {
           ...makePayload('cron-app'),
           cron: [{ schedule: '*/5 * * * *', path: '/api/cron/check' }],
         });
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         const secret = orkify.getCronSecret('cron-app');
         expect(secret).toBeDefined();
@@ -295,7 +296,7 @@ describe('Orchestrator', () => {
 
       try {
         await orkify.up(makePayload('no-cron'));
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         expect(orkify.getCronSecret('no-cron')).toBeUndefined();
       } finally {
@@ -448,7 +449,7 @@ describe('Orchestrator', () => {
       try {
         await orkify.up(makePayload('status-1'));
         await orkify.up(makePayload('status-2'));
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         const status = orkify.getDaemonStatus();
         expect(status.pid).toBe(process.pid);
@@ -470,7 +471,7 @@ describe('Orchestrator', () => {
         await orkify.up(makePayload('shut-1'));
         await orkify.up(makePayload('shut-2'));
         await orkify.up(makePayload('shut-3'));
-        await new Promise((r) => setTimeout(r, 500));
+        await allAppsReady(orkify);
 
         // Monkey-patch the 2nd container's stop() to throw
         const container2 = orkify.getProcessByName('shut-2');

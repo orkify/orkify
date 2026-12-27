@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ORKIFY_HOME } from './setup.js';
 import {
+  eventually,
   httpGet,
   orkify,
   sleep,
@@ -288,20 +289,43 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
  * Make requests to multiple workers and verify a cache key's value.
  * Returns the set of worker IDs that were hit.
  */
-async function verifyAcrossWorkers(
+/**
+ * Request `path` until 30 answers in a row pass `check` and came from more than
+ * one worker: updates reach the other workers a moment after the response.
+ */
+function everyWorker(
+  port: number,
+  path: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  check: (data: any) => void
+): Promise<Set<string>> {
+  return eventually(async () => {
+    const workers = new Set<string>();
+    for (let i = 0; i < 30; i++) {
+      const { body } = await httpGet(`http://localhost:${port}${path}`);
+      const data = JSON.parse(body);
+      check(data);
+      workers.add(data.worker);
+    }
+    expect(workers.size).toBeGreaterThan(1);
+    return workers;
+  });
+}
+
+function verifyAcrossWorkers(
   port: number,
   key: string,
-  expected: null | string,
-  requests = 30
+  expected: null | string
 ): Promise<Set<string>> {
-  const workers = new Set<string>();
-  for (let i = 0; i < requests; i++) {
-    const { body } = await httpGet(`http://localhost:${port}/cache/get?key=${key}`);
-    const data = JSON.parse(body);
-    expect(data.value).toBe(expected);
-    workers.add(data.worker);
-  }
-  return workers;
+  return everyWorker(port, `/cache/get?key=${key}`, (data) => expect(data.value).toBe(expected));
+}
+
+/** Wait until `getAsync` finds the entry, in memory or on disk. */
+function waitForEntry(port: number, key: string, expected: null | string): Promise<void> {
+  return eventually(async () => {
+    const { body } = await httpGet(`http://localhost:${port}/cache/get-async?key=${key}`);
+    expect(JSON.parse(body).value).toBe(expected);
+  });
 }
 
 describe('Cluster Cache', () => {
@@ -328,7 +352,6 @@ describe('Cluster Cache', () => {
 
     it('syncs cache.set across workers', async () => {
       await httpGet(`http://localhost:${PORT}/cache/set?key=greeting&value=hello`);
-      await sleep(300);
 
       const workers = await verifyAcrossWorkers(PORT, 'greeting', 'hello');
       expect(workers.size).toBeGreaterThan(1);
@@ -336,10 +359,9 @@ describe('Cluster Cache', () => {
 
     it('syncs cache.delete across workers', async () => {
       await httpGet(`http://localhost:${PORT}/cache/set?key=temp&value=exists`);
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'temp', 'exists');
 
       await httpGet(`http://localhost:${PORT}/cache/delete?key=temp`);
-      await sleep(300);
 
       const workers = await verifyAcrossWorkers(PORT, 'temp', null);
       expect(workers.size).toBeGreaterThan(1);
@@ -348,10 +370,10 @@ describe('Cluster Cache', () => {
     it('syncs cache.clear across workers', async () => {
       await httpGet(`http://localhost:${PORT}/cache/set?key=a&value=1`);
       await httpGet(`http://localhost:${PORT}/cache/set?key=b&value=2`);
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'a', '1');
+      await verifyAcrossWorkers(PORT, 'b', '2');
 
       await httpGet(`http://localhost:${PORT}/cache/clear`);
-      await sleep(300);
 
       const workers = await verifyAcrossWorkers(PORT, 'a', null);
       expect(workers.size).toBeGreaterThan(1);
@@ -384,16 +406,12 @@ describe('Cluster Cache', () => {
     });
 
     it('expires entries after TTL across all workers', async () => {
-      // Set with a 2-second TTL
-      await httpGet(`http://localhost:${PORT}/cache/set?key=ephemeral&value=short-lived&ttl=2`);
-      await sleep(300);
+      // Long enough to check every worker before it expires, also on a slow machine
+      await httpGet(`http://localhost:${PORT}/cache/set?key=ephemeral&value=short-lived&ttl=5`);
 
       // Value should exist on all workers right now
       const workersBefore = await verifyAcrossWorkers(PORT, 'ephemeral', 'short-lived');
       expect(workersBefore.size).toBeGreaterThan(1);
-
-      // Wait for TTL to expire
-      await sleep(2500);
 
       // Value should be gone on all workers (lazy TTL check on get)
       const workersAfter = await verifyAcrossWorkers(PORT, 'ephemeral', null);
@@ -425,7 +443,7 @@ describe('Cluster Cache', () => {
     it('new workers receive cache snapshot after reload', async () => {
       // Set a value before reload
       await httpGet(`http://localhost:${PORT}/cache/set?key=survive&value=reload-test`);
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'survive', 'reload-test');
 
       // Verify it's set
       const { body: before } = await httpGet(`http://localhost:${PORT}/cache/get?key=survive`);
@@ -517,7 +535,7 @@ describe('Cluster Cache', () => {
       await waitForClusterReady(WORKERS, PORT);
 
       await httpGet(`http://localhost:${PORT}/cache/set?key=volatile&value=will-be-lost`);
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'volatile', 'will-be-lost');
 
       // Verify it's set
       const { body: before } = await httpGet(`http://localhost:${PORT}/cache/get?key=volatile`);
@@ -600,7 +618,7 @@ describe('Cluster Cache', () => {
       await httpGet(
         `http://localhost:${PORT}/cache/set-tagged?key=config:proj1:b&value=vb&tag=project:proj1&ttl=60`
       );
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'config:proj1:b', 'vb');
 
       // Verify both exist across workers
       const workers1 = await verifyAcrossWorkers(PORT, 'config:proj1:a', 'va');
@@ -608,7 +626,6 @@ describe('Cluster Cache', () => {
 
       // Invalidate the tag from any worker
       await httpGet(`http://localhost:${PORT}/cache/invalidate-tag?tag=project:proj1`);
-      await sleep(300);
 
       // Both keys should be gone on all workers
       const workersA = await verifyAcrossWorkers(PORT, 'config:proj1:a', null);
@@ -625,7 +642,8 @@ describe('Cluster Cache', () => {
       await httpGet(
         `http://localhost:${PORT}/cache/set-tagged?key=reload-tag:b&value=v2&tag=reload-group&ttl=60`
       );
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'reload-tag:a', 'v1');
+      await verifyAcrossWorkers(PORT, 'reload-tag:b', 'v2');
 
       // Reload workers
       orkify(`reload ${APP_NAME}`);
@@ -633,7 +651,6 @@ describe('Cluster Cache', () => {
 
       // Tags should still work after reload
       await httpGet(`http://localhost:${PORT}/cache/invalidate-tag?tag=reload-group`);
-      await sleep(300);
 
       const workers = await verifyAcrossWorkers(PORT, 'reload-tag:a', null);
       expect(workers.size).toBeGreaterThan(1);
@@ -664,37 +681,21 @@ describe('Cluster Cache', () => {
     it('invalidateTag timestamp syncs across workers', async () => {
       // Invalidate a tag on one worker
       await httpGet(`http://localhost:${PORT}/cache/invalidate-tag?tag=sync-tag`);
-      await sleep(300);
 
       // All workers should have the timestamp
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(
-          `http://localhost:${PORT}/cache/get-tag-expiration?tags=sync-tag`
-        );
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-tag-expiration?tags=sync-tag', (data) => {
         expect(data.timestamp).toBeGreaterThan(0);
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 30000);
 
     it('updateTagTimestamp syncs across workers', async () => {
       await httpGet(
         `http://localhost:${PORT}/cache/update-tag-timestamp?tag=manual-tag&timestamp=99999`
       );
-      await sleep(300);
 
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(
-          `http://localhost:${PORT}/cache/get-tag-expiration?tags=manual-tag`
-        );
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-tag-expiration?tags=manual-tag', (data) => {
         expect(data.timestamp).toBe(99999);
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 30000);
 
     it('tag timestamps survive reload via snapshot', async () => {
@@ -702,23 +703,17 @@ describe('Cluster Cache', () => {
       await httpGet(
         `http://localhost:${PORT}/cache/update-tag-timestamp?tag=reload-tag&timestamp=12345`
       );
-      await sleep(300);
+      const path = '/cache/get-tag-expiration?tags=reload-tag';
+      await everyWorker(PORT, path, (data) => expect(data.timestamp).toBe(12345));
 
       // Reload workers
       orkify(`reload ${APP_NAME}`);
       await waitForClusterReady(WORKERS, PORT);
 
       // New workers should have the tag timestamp from snapshot
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(
-          `http://localhost:${PORT}/cache/get-tag-expiration?tags=reload-tag`
-        );
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-tag-expiration?tags=reload-tag', (data) => {
         expect(data.timestamp).toBe(12345);
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 60000);
   });
 
@@ -745,13 +740,9 @@ describe('Cluster Cache', () => {
 
     it('Map value syncs across workers via IPC', async () => {
       await httpGet(`http://localhost:${PORT}/cache/set-map?key=my-map&entries=a:1,b:2`);
-      await sleep(300);
 
       // Verify on multiple workers
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(`http://localhost:${PORT}/cache/get-type?key=my-map`);
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-type?key=my-map', (data) => {
         expect(data.isMap).toBe(true);
         expect(data.entries).toEqual(
           expect.arrayContaining([
@@ -759,24 +750,16 @@ describe('Cluster Cache', () => {
             ['b', 2],
           ])
         );
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 30000);
 
     it('Set value syncs across workers via IPC', async () => {
       await httpGet(`http://localhost:${PORT}/cache/set-set?key=my-set&items=x,y,z`);
-      await sleep(300);
 
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(`http://localhost:${PORT}/cache/get-type?key=my-set`);
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-type?key=my-set', (data) => {
         expect(data.isSet).toBe(true);
         expect(data.items).toEqual(expect.arrayContaining(['x', 'y', 'z']));
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 30000);
   });
 
@@ -815,7 +798,7 @@ describe('Cluster Cache', () => {
 
       // Set a Map value
       await httpGet(`http://localhost:${PORT}/cache/set-map?key=persist-map&entries=x:10,y:20`);
-      await sleep(300);
+      await everyWorker(PORT, '/cache/get-type?key=persist-map', (d) => expect(d.isMap).toBe(true));
 
       // Verify it's set
       const { body: before } = await httpGet(
@@ -832,10 +815,7 @@ describe('Cluster Cache', () => {
       await waitForClusterReady(WORKERS, PORT);
 
       // Map should be restored
-      const workers = new Set<string>();
-      for (let i = 0; i < 30; i++) {
-        const { body } = await httpGet(`http://localhost:${PORT}/cache/get-type?key=persist-map`);
-        const data = JSON.parse(body);
+      await everyWorker(PORT, '/cache/get-type?key=persist-map', (data) => {
         expect(data.isMap).toBe(true);
         expect(data.entries).toEqual(
           expect.arrayContaining([
@@ -843,9 +823,7 @@ describe('Cluster Cache', () => {
             ['y', 20],
           ])
         );
-        workers.add(data.worker);
-      }
-      expect(workers.size).toBeGreaterThan(1);
+      });
     }, 90000);
   });
 
@@ -884,7 +862,7 @@ describe('Cluster Cache', () => {
       await waitForClusterReady(WORKERS, PORT);
 
       await httpGet(`http://localhost:${PORT}/cache/set?key=durable&value=persist-test`);
-      await sleep(300);
+      await verifyAcrossWorkers(PORT, 'durable', 'persist-test');
 
       // Verify it's set
       const { body: before } = await httpGet(`http://localhost:${PORT}/cache/get?key=durable`);
@@ -944,7 +922,7 @@ describe('Cluster Cache', () => {
         await httpGet(`http://localhost:${PORT}/cache/set?key=entry-${i}&value=val-${i}`);
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'entry-0', 'val-0');
 
       // The earliest entries should have been evicted from memory
       // Sync get may return null for evicted entries
@@ -984,7 +962,7 @@ describe('Cluster Cache', () => {
         await httpGet(`http://localhost:${PORT}/cache/set?key=persist-${i}&value=pval-${i}`);
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'persist-0', 'pval-0');
 
       // Kill daemon gracefully — triggers flush of in-memory entries to disk
       orkify('kill');
@@ -1023,7 +1001,7 @@ describe('Cluster Cache', () => {
         );
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'tagged-0', 'tv-0');
 
       // Verify an evicted entry is on disk
       const { body: beforeBody } = await httpGet(
@@ -1033,7 +1011,8 @@ describe('Cluster Cache', () => {
 
       // Invalidate the tag — should clear both memory and disk
       await httpGet(`http://localhost:${PORT}/cache/invalidate-tag?tag=fb-group`);
-      await sleep(500);
+      await waitForEntry(PORT, 'tagged-0', null);
+      await waitForEntry(PORT, 'tagged-7', null);
 
       // All entries with that tag should be gone, even from disk
       const { body: afterBody } = await httpGet(
@@ -1086,7 +1065,7 @@ describe('Cluster Cache', () => {
         await httpGet(`http://localhost:${PORT}/cache/set?key=fk-${i}&value=fv-${i}`);
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'fk-0', 'fv-0');
 
       // getAsync should recover evicted entries from disk
       const { body } = await httpGet(`http://localhost:${PORT}/cache/get-async?key=fk-0`);
@@ -1112,7 +1091,7 @@ describe('Cluster Cache', () => {
         await httpGet(`http://localhost:${PORT}/cache/set?key=fp-${i}&value=fpv-${i}`);
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'fp-0', 'fpv-0');
 
       // Kill daemon — triggers flush
       orkify('kill');
@@ -1163,7 +1142,7 @@ describe('Cluster Cache', () => {
         await httpGet(`http://localhost:${PORT}/cache/set?key=nofb-${i}&value=nv-${i}`);
         await sleep(100);
       }
-      await sleep(500);
+      await waitForEntry(PORT, 'nofb-0', null);
 
       // Latest entries should be in memory
       const { body: latestBody } = await httpGet(`http://localhost:${PORT}/cache/get?key=nofb-7`);

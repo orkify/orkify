@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { stringify as stringifyYaml } from 'yaml';
 import { MCP_TOKEN_PREFIX } from '../../src/constants.js';
-import { orkify, orkifyWithEnv, sleep } from './test-utils.js';
+import { orkify, orkifyWithEnv, sleep, waitForPortFree } from './test-utils.js';
 
 const IS_CI = process.env.CI === 'true';
 
@@ -617,15 +617,7 @@ describe('MCP HTTP Server', () => {
       expect(output).toContain('stopped');
 
       // Port should be freed
-      await sleep(200);
-      const portFree = await new Promise<boolean>((resolve) => {
-        const srv = createNetServer();
-        srv.once('error', () => resolve(false));
-        srv.listen(port, '127.0.0.1', () => {
-          srv.close(() => resolve(true));
-        });
-      });
-      expect(portFree).toBe(true);
+      await waitForPortFree(port);
 
       // Status should show not running
       const statusOutput = orkifyTest('mcp status');
@@ -646,17 +638,9 @@ describe('MCP HTTP Server', () => {
 
       // Kill the daemon
       orkifyWithEnv('kill', testEnv);
-      await sleep(500);
 
       // Port should be freed
-      const portFree = await new Promise<boolean>((resolve) => {
-        const srv = createNetServer();
-        srv.once('error', () => resolve(false));
-        srv.listen(killTestPort, '127.0.0.1', () => {
-          srv.close(() => resolve(true));
-        });
-      });
-      expect(portFree).toBe(true);
+      await waitForPortFree(killTestPort);
 
       // Restart daemon and MCP for other tests
       orkifyWithEnv(`mcp --simple-http --port ${port} --bind 127.0.0.1`, testEnv);
@@ -670,7 +654,7 @@ describe('MCP HTTP Server', () => {
 
       // Start MCP on a dedicated port (restarts daemon)
       orkifyWithEnv('kill', testEnv);
-      await sleep(300);
+      await waitForPortFree(port);
       orkifyWithEnv(`mcp --simple-http --port ${snapPort} --bind 127.0.0.1`, testEnv);
       await waitForServer(snapPort);
 
@@ -679,7 +663,7 @@ describe('MCP HTTP Server', () => {
 
       // Kill daemon — MCP port should be freed
       orkifyWithEnv('kill', testEnv);
-      await sleep(500);
+      await waitForPortFree(snapPort);
 
       // Restore — should bring MCP back
       orkifyWithEnv('restore', testEnv);
@@ -695,7 +679,7 @@ describe('MCP HTTP Server', () => {
 
       // Clean up and restart the main test MCP server
       orkifyWithEnv('kill', testEnv);
-      await sleep(300);
+      await waitForPortFree(snapPort);
       orkifyWithEnv(`mcp --simple-http --port ${port} --bind 127.0.0.1`, testEnv);
       await waitForServer();
     }, 30000);
@@ -841,17 +825,9 @@ describe('MCP HTTP graceful shutdown', () => {
 
       // Stop via CLI
       orkifyWithEnv('mcp stop', env);
-      await sleep(300);
 
       // Verify port is freed — we can bind to it again
-      const portFree = await new Promise<boolean>((resolve) => {
-        const srv = createNetServer();
-        srv.once('error', () => resolve(false));
-        srv.listen(serverPort, '127.0.0.1', () => {
-          srv.close(() => resolve(true));
-        });
-      });
-      expect(portFree).toBe(true);
+      await waitForPortFree(serverPort);
     } finally {
       await stopIsolatedServer(dir, env);
     }

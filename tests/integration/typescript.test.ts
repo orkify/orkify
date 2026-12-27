@@ -47,8 +47,8 @@ server.listen(PORT, () => {
 describe('TypeScript support', () => {
   const appDir = join(tmpdir(), `orkify-ts-test-${process.pid}`);
   const appFile = join(appDir, 'app.ts');
-  const PORT_FORK = '4200';
-  const PORT_CLUSTER = '4201';
+  const PORT_FORK = '4300';
+  const PORT_CLUSTER = '4301';
   const forkName = 'test-ts-fork';
   const clusterName = 'test-ts-cluster';
 

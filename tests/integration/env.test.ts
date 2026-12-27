@@ -116,7 +116,7 @@ API_KEY=secret-key-123`
           }));
         });
 
-        server.listen(3018, () => {
+        server.listen(3054, () => {
 
         });
 
@@ -134,7 +134,7 @@ API_KEY=secret-key-123`
     orkify(`up ${scriptPath} -n ${appName} --node-args="--env-file=${envFilePath}"`);
     await waitForProcessOnline(appName);
 
-    const { status, body } = await httpGet('http://localhost:3018/');
+    const { status, body } = await httpGet('http://localhost:3054/');
     expect(status).toBe(200);
 
     const data = JSON.parse(body);
@@ -148,7 +148,7 @@ API_KEY=secret-key-123`
     orkify(`restart ${appName}`);
     await waitForProcessOnline(appName);
 
-    const { status, body } = await httpGet('http://localhost:3018/');
+    const { status, body } = await httpGet('http://localhost:3054/');
     expect(status).toBe(200);
 
     const data = JSON.parse(body);
@@ -185,11 +185,11 @@ API_KEY=secret-key-123`
       stderr += chunk.toString();
     });
 
-    await waitForHttpReady('http://localhost:3018/', 20000).catch((err) => {
+    await waitForHttpReady('http://localhost:3054/', 20000).catch((err) => {
       throw new Error(`${(err as Error).message}\norkify run stderr: ${stderr}`);
     });
 
-    const { status, body } = await httpGet('http://localhost:3018/');
+    const { status, body } = await httpGet('http://localhost:3054/');
     expect(status).toBe(200);
 
     const data = JSON.parse(body);

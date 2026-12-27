@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { BIN } from './setup.js';
-import { orkify, sleep, waitForDaemonKilled } from './test-utils.js';
+import { orkify, sleep, waitForDaemonKilled, waitForFileText } from './test-utils.js';
 
 describe('startup-lock', () => {
   const DAEMON_LOG = join(homedir(), '.orkify', 'daemon.log');
@@ -38,12 +38,10 @@ describe('startup-lock', () => {
       new Promise<void>((resolve) => p2.on('close', () => resolve())),
     ]);
 
-    // Give daemon a moment to write log
+    await waitForFileText(DAEMON_LOG, 'ORKIFY daemon started', logOffset);
+    // A second daemon would log a moment later: this wait has to be a fixed one
     await sleep(500);
-
-    // Read new log entries
-    const fullLog = readFileSync(DAEMON_LOG, 'utf-8');
-    const newEntries = fullLog.slice(logOffset);
+    const newEntries = readFileSync(DAEMON_LOG, 'utf-8').slice(logOffset);
 
     // Count "daemon started" lines — should be exactly 1
     const startedLines = newEntries

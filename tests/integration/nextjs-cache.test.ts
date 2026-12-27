@@ -2,7 +2,14 @@ import { execSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { httpGet, orkify, sleep, waitForClusterReady, waitForHttpReady } from './test-utils.js';
+import {
+  eventually,
+  httpGet,
+  orkify,
+  sleep,
+  waitForClusterReady,
+  waitForHttpReady,
+} from './test-utils.js';
 
 const ROOT = process.cwd();
 const EXAMPLE_DIR = join(ROOT, 'examples', 'nextjs');
@@ -96,16 +103,13 @@ describe('Next.js Cache Handlers', () => {
     const { status } = await httpGet(`http://localhost:${PORT}/api/revalidate?tag=posts`);
     expect(status).toBe(200);
 
-    // Wait a moment for invalidation to propagate
-    await sleep(1000);
-
-    // Next request should get fresh content with a new timestamp
-    const { body: after } = await httpGet(`http://localhost:${PORT}/posts`);
-    const tsAfter = extractTimestamp(after);
-    expect(tsAfter).toBeTruthy();
-
-    // The timestamp should be different (re-rendered)
-    expect(tsAfter).not.toBe(tsBefore);
+    // Fresh content with a new timestamp, once the workers know about it
+    await eventually(async () => {
+      const { body: after } = await httpGet(`http://localhost:${PORT}/posts`);
+      const tsAfter = extractTimestamp(after);
+      expect(tsAfter).toBeTruthy();
+      expect(tsAfter).not.toBe(tsBefore);
+    }, 10_000);
   }, 15_000);
 
   it('cache works across workers', async () => {
@@ -144,7 +148,6 @@ describe('Next.js Cache Handlers', () => {
   it('standalone mode works without orkify', async () => {
     // Stop the cluster first
     orkify(`down ${APP_NAME}`);
-    await sleep(2000);
 
     // Start standalone with Node directly (use spawn, not execSync)
     const standalonePort = 4221;

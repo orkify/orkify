@@ -2,7 +2,14 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { httpGet, orkify, sleep, waitForHttpReady, waitForProcessOnline } from './test-utils.js';
+import {
+  eventually,
+  httpGet,
+  orkify,
+  sleep,
+  waitForHttpReady,
+  waitForProcessOnline,
+} from './test-utils.js';
 
 function stripAnsi(str: string): string {
   // eslint-disable-next-line no-control-regex
@@ -332,16 +339,14 @@ describe('Cluster Reload State', () => {
     // Crash a random worker
     await httpGet('http://localhost:3041/crash');
 
-    // Wait for worker to recover
-    await sleep(500); // Let the crash happen
+    const totalErrors = () =>
+      parseWorkerCounters(orkify('list'), appName).reduce((sum, w) => sum + w.errors, 0);
+    await eventually(() => expect(totalErrors()).toBe(totalErrorsBefore + 1));
+
+    // The worker recovers, without another crash
     await waitForProcessWorkersOnline(appName, 2, 15000);
     await waitForHttpReady('http://localhost:3041/health');
-
-    const listAfter = orkify('list');
-    const workersAfter = parseWorkerCounters(listAfter, appName);
-    const totalErrorsAfter = workersAfter.reduce((sum, w) => sum + w.errors, 0);
-
-    expect(totalErrorsAfter).toBe(totalErrorsBefore + 1);
+    expect(totalErrors()).toBe(totalErrorsBefore + 1);
   }, 20000);
 
   it('worker IDs stay stable after crash', () => {
