@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ORKIFY_HOME } from './setup.js';
-import { orkify, waitForProcessOnline } from './test-utils.js';
+import { orkify, orkifyWithEnv, waitForProcessOnline } from './test-utils.js';
 
 /**
  * Tests that `orkify kill` blocks until the daemon process is fully dead.
@@ -41,6 +41,17 @@ describe('kill waits for daemon exit', () => {
       });
     `
     );
+
+    // Daemon that needs half a second to exit after it closed its connections
+    writeFileSync(
+      join(tempDir, 'slow-exit.cjs'),
+      `if (/daemon[\\\\/]index\\.js$/.test(process.argv[1] ?? '')) {
+        process.on('exit', () => {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        });
+      }`
+    );
+    orkify('kill');
   });
 
   afterAll(() => {
@@ -50,7 +61,8 @@ describe('kill waits for daemon exit', () => {
 
   it('daemon is dead when orkify kill returns', async () => {
     // Start a process and snapshot it
-    orkify(`up ${scriptPath} -n ${APP_NAME}`);
+    const slowExit = join(tempDir, 'slow-exit.cjs').replaceAll('\\', '/');
+    orkifyWithEnv(`up ${scriptPath} -n ${APP_NAME}`, { NODE_OPTIONS: `--require ${slowExit}` });
     await waitForProcessOnline(APP_NAME);
     orkify('snap');
 

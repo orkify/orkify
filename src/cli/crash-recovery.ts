@@ -2,21 +2,7 @@ import type { McpStartPayload, ProcessConfig } from '../types/index.js';
 import { IPCMessageType } from '../constants.js';
 import { DaemonClient } from '../ipc/DaemonClient.js';
 import { restoreDaemon } from '../ipc/restoreDaemon.js';
-
-/**
- * Wait for a process to exit by polling kill(pid, 0).
- */
-async function waitForPidDead(pid: number, maxWait: number): Promise<void> {
-  const deadline = Date.now() + maxWait;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return; // Process is dead
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
+import { waitForPidDead } from '../pid-file.js';
 
 async function main() {
   const raw = process.env.ORKIFY_CRASH_RECOVERY;

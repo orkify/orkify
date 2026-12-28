@@ -147,6 +147,8 @@ export class Orchestrator extends EventEmitter {
     try {
       await container.start();
     } catch (err) {
+      // A crashed cluster primary would otherwise keep restarting unmanaged
+      container.forceKill();
       this.processes.delete(processId);
       this.nameToId.delete(name);
       throw err;

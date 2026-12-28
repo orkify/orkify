@@ -21,3 +21,18 @@ export function createPidFile(path: string): number {
     throw err;
   }
 }
+
+/**
+ * Wait for a process to exit by polling kill(pid, 0).
+ */
+export async function waitForPidDead(pid: number, maxWait: number): Promise<void> {
+  const deadline = Date.now() + maxWait;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return; // Process is dead
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}

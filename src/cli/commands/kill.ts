@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { IPCMessageType } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { waitForPidDead } from '../../pid-file.js';
 
 export const killCommand = new Command('kill')
   .description('Kill the ORKIFY daemon')
@@ -18,6 +19,10 @@ export const killCommand = new Command('kill')
         // Without this, callers like systemd may start a new daemon
         // while the old one is still shutting down.
         await daemonClient.waitForClose();
+        // The connection closes shortly before the process exits. A daemon
+        // from before 1.2.1 does not send its PID.
+        const { pid } = (response.data ?? {}) as { pid?: number };
+        if (pid) await waitForPidDead(pid, 5000);
         console.log(chalk.yellow('⏹ ORKIFY daemon killed'));
       } else {
         console.error(chalk.red(`✗ Failed to kill daemon: ${response.error}`));

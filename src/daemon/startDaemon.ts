@@ -194,7 +194,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   }
 
   // Acquire exclusive PID lock — throws if another daemon is running
-  const pidLockFd = acquirePidLock();
+  let pidLockFd: null | number = acquirePidLock();
 
   const orchestrator = new Orchestrator();
   const cronScheduler = new CronScheduler(orchestrator);
@@ -591,6 +591,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
     return createResponse(request.id, true, {
       killing: true,
+      pid: process.pid,
       env,
       processes,
       mcpOptions: mcpOptions ?? undefined,
@@ -762,10 +763,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   // Release PID lock and clean up socket
   function cleanup() {
-    try {
+    // Runs twice after a crash: by then the number can belong to another file
+    if (pidLockFd !== null) {
       closeSync(pidLockFd);
-    } catch {
-      // Ignore — may already be closed
+      pidLockFd = null;
     }
     try {
       if (existsSync(DAEMON_PID_FILE)) {

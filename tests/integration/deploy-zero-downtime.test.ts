@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Agent, get } from 'node:http';
 import { cpus, tmpdir } from 'node:os';
@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ORKIFY_CONFIG_FILE } from '../../src/constants.js';
 import { createTarball } from '../../src/deploy/tarball.js';
-import { BIN, IS_WINDOWS } from './setup.js';
+import { BIN, EXAMPLES, IS_WINDOWS } from './setup.js';
 import { orkify, sleep } from './test-utils.js';
 
 const PORT = 4320;
 const NEW_PORT = 4321;
 const APP_NAME = 'zero-downtime-test';
+const STOPPED_APP = 'zdt-stopped';
 
 interface Info {
   version: string;
@@ -125,6 +126,7 @@ const expectNoFailedRequests = (answers: Array<Info | null>) => {
 describe('Deploy without downtime', () => {
   const tempDirs: string[] = [];
   const sockets: Agent[] = [];
+  const followers: ChildProcess[] = [];
   let envDir: string;
 
   beforeAll(() => {
@@ -134,6 +136,7 @@ describe('Deploy without downtime', () => {
 
   afterEach(() => {
     for (const agent of sockets.splice(0)) agent.destroy();
+    for (const child of followers.splice(0)) child.kill();
   });
 
   afterAll(() => {
@@ -191,10 +194,24 @@ describe('Deploy without downtime', () => {
     });
   }
 
+  /** Keep `orkify logs -f` running, and with it a connection to the daemon. */
+  function followLogs(name: string): Promise<void> {
+    const child = spawn('node', [BIN, 'logs', name, '--follow']);
+    followers.push(child);
+    return new Promise((resolve) => child.stdout.once('data', () => resolve()));
+  }
+
   let v1: Info[];
   let v2: Info[];
 
-  it('starts the first release', async () => {
+  it('starts the first release and removes a stopped app', async () => {
+    // Deleting a stopped app must not close connections the daemon opened since.
+    // With `orkify logs -f` running, the deploy's connection gets the file
+    // descriptor number that belonged to a log file of the stopped app.
+    orkify(`up ${join(EXAMPLES, 'basic', 'app.js')} -n ${STOPPED_APP}`);
+    orkify(`down ${STOPPED_APP}`);
+    await followLogs(STOPPED_APP);
+
     const output = await deploy('v1', { SECRET: 'one', ONLY_IN_FIRST: 'yes' });
     expect(output).toContain('Deploy complete');
     v1 = await allWorkers(2);
@@ -202,6 +219,7 @@ describe('Deploy without downtime', () => {
       ['0', 'v1', 'one', 'yes'],
       ['1', 'v1', 'one', 'yes'],
     ]);
+    expect(orkify('list')).not.toContain(STOPPED_APP);
   }, 60000);
 
   it('answers every request while a new release rolls out', async () => {

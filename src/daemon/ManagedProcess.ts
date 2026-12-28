@@ -338,7 +338,7 @@ export class ManagedProcess extends EventEmitter {
           );
           setTimeout(() => {
             if (!this.isShuttingDown) {
-              this.startFork();
+              this.startFork().catch((err) => this.logRestartFailure(err));
             }
           }, backoffDelay);
         } else {
@@ -612,7 +612,7 @@ export class ManagedProcess extends EventEmitter {
           );
           setTimeout(() => {
             if (!this.isShuttingDown) {
-              this.startCluster();
+              this.startCluster().catch((err) => this.logRestartFailure(err));
             }
           }, backoffDelay);
         } else {
@@ -632,6 +632,12 @@ export class ManagedProcess extends EventEmitter {
     primary.on('error', (err) => {
       console.error(`[${this.config.name}] Cluster primary error:`, err.message);
     });
+  }
+
+  /** A restart runs from a timer: a rejection nobody handles would stop the daemon. */
+  private logRestartFailure(err: unknown): void {
+    if (this.isShuttingDown) return;
+    console.error(`[${this.config.name}] Restart failed:`, (err as Error).message);
   }
 
   private waitForPrimaryReady(): Promise<void> {

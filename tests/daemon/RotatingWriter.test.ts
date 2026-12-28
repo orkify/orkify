@@ -1,10 +1,14 @@
 import {
+  closeSync,
   createReadStream,
   existsSync,
+  fstatSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -311,7 +315,7 @@ describe('RotatingWriter', () => {
       writer.write('before\n');
       writer.end(); // closes fd
 
-      // write() should detect EBADF, re-open the fd, and retry the write
+      // write() should re-open the file
       expect(() => writer.write('after-heal\n')).not.toThrow();
       writer.end();
 
@@ -360,6 +364,63 @@ describe('RotatingWriter', () => {
       writer.end();
       expect(() => writer.end()).not.toThrow();
       expect(() => writer.end()).not.toThrow();
+    });
+
+    // The system hands a closed descriptor number to the next file or socket
+    describe('when another file got its old descriptor number', () => {
+      function endedWriterAndOtherFile() {
+        const writer = new RotatingWriter(logPath(), 1024 * 1024, 5);
+        const oldFd = (writer as unknown as { fd: number }).fd;
+        writer.end();
+        const otherPath = join(tempDir, 'other.txt');
+        const opened: number[] = [];
+        // Usually the first one; other handles may have been freed as well
+        do opened.push(openSync(otherPath, 'a'));
+        while (!opened.includes(oldFd) && opened.length < 100);
+        expect(opened).toContain(oldFd);
+        const isOpen = () => {
+          try {
+            return fstatSync(oldFd).ino === statSync(otherPath).ino;
+          } catch {
+            return false;
+          }
+        };
+        const closeAll = () => {
+          for (const fd of opened) if (fd !== oldFd || isOpen()) closeSync(fd);
+        };
+        return { writer, otherPath, isOpen, closeAll };
+      }
+
+      it('end() does not close it', () => {
+        const { writer, isOpen, closeAll } = endedWriterAndOtherFile();
+        try {
+          writer.end();
+          expect(isOpen()).toBe(true);
+        } finally {
+          closeAll();
+        }
+      });
+
+      it('write() does not write into it', () => {
+        const { writer, otherPath, closeAll } = endedWriterAndOtherFile();
+        try {
+          writer.write('late line\n');
+          expect(readFileSync(otherPath, 'utf-8')).toBe('');
+          expect(readFileSync(logPath(), 'utf-8')).toBe('late line\n');
+        } finally {
+          closeAll();
+        }
+      });
+
+      it('flush() does not close it', async () => {
+        const { writer, isOpen, closeAll } = endedWriterAndOtherFile();
+        try {
+          await writer.flush();
+          expect(isOpen()).toBe(true);
+        } finally {
+          closeAll();
+        }
+      });
     });
 
     it('flush() recovers after end() closed the file descriptor', async () => {

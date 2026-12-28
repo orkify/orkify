@@ -18,7 +18,12 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 
 export class RotatingWriter {
-  private fd: number;
+  /**
+   * `null` once closed. The system hands a closed number to the next file or
+   * socket, so using it again would write to or close somebody else's.
+   */
+  private fd: null | number;
+  private ended = false;
   private bytesWritten: number;
   private lastRotationDate: string;
   private rotating = false;
@@ -57,29 +62,41 @@ export class RotatingWriter {
 
   write(data: string): void {
     try {
-      writeSync(this.fd, data);
+      writeSync(this.open(), data);
     } catch (err) {
-      // Self-heal a closed fd (e.g., from a failed rotation on a full disk)
-      if ((err as NodeJS.ErrnoException).code === 'EBADF') {
-        try {
-          mkdirSync(dirname(this.filePath), { recursive: true });
-          this.fd = openSync(this.filePath, 'a');
-          writeSync(this.fd, data);
-        } catch {
-          return;
-        }
-      } else {
-        console.error(`Log write error (${this.filePath}):`, (err as Error).message);
-        return;
-      }
+      console.error(`Log write error (${this.filePath}):`, (err as Error).message);
+      return;
+    } finally {
+      // Output that arrives after end() is still logged, but nothing stays open
+      if (this.ended) this.close();
     }
     this.bytesWritten += Buffer.byteLength(data);
 
-    if (this.maxFiles > 0 && !this.rotating) {
+    if (this.maxFiles > 0 && !this.rotating && !this.ended) {
       const today = this.todayString();
       if (this.bytesWritten >= this.maxSize || today !== this.lastRotationDate) {
         this.rotate();
       }
+    }
+  }
+
+  /** The open descriptor; opens the file if needed (e.g. after a failed rotation). */
+  private open(): number {
+    if (this.fd === null) {
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      this.fd = openSync(this.filePath, 'a');
+    }
+    return this.fd;
+  }
+
+  private close(): void {
+    if (this.fd === null) return;
+    const fd = this.fd;
+    this.fd = null;
+    try {
+      closeSync(fd);
+    } catch {
+      // Nothing more we can do
     }
   }
 
@@ -91,13 +108,13 @@ export class RotatingWriter {
       const rotatedPath = `${this.filePath}-${timestamp}`;
 
       // Close the current fd so all data is flushed to the inode
-      closeSync(this.fd);
+      this.close();
 
       // Rename the file — the data stays with the inode
       renameSync(this.filePath, rotatedPath);
 
       // Open a new fd at the original path
-      this.fd = openSync(this.filePath, 'a');
+      this.open();
 
       this.bytesWritten = 0;
       this.lastRotationDate = this.todayString();
@@ -112,12 +129,7 @@ export class RotatingWriter {
     } catch (err) {
       this.rotating = false;
       console.error(`Log rotation error (${this.filePath}):`, (err as Error).message);
-      // Try to re-open fd if it was closed
-      try {
-        this.fd = openSync(this.filePath, 'a');
-      } catch {
-        // Nothing more we can do
-      }
+      // The next write re-opens the file
     }
   }
 
@@ -199,11 +211,7 @@ export class RotatingWriter {
     // Wait for any in-flight compression to finish before cleaning up
     await this.compressionChain;
 
-    try {
-      closeSync(this.fd);
-    } catch {
-      // fd may already be closed
-    }
+    this.close();
 
     try {
       truncateSync(this.filePath, 0);
@@ -229,16 +237,14 @@ export class RotatingWriter {
       // Ignore
     }
 
-    this.fd = openSync(this.filePath, 'a');
+    this.open();
+    if (this.ended) this.close();
     this.bytesWritten = 0;
   }
 
   end(): void {
-    try {
-      closeSync(this.fd);
-    } catch {
-      // fd may already be closed
-    }
+    this.ended = true;
+    this.close();
   }
 
   /** Wait for all pending compressions to complete. */
