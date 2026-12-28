@@ -1,4 +1,4 @@
-import { execSync, spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync,
@@ -285,7 +285,7 @@ export class DeployExecutor {
   }
 
   private extract(tarPath: string, destDir: string): void {
-    execSync(`tar xzf "${tarPath}" -C "${destDir}"`, { stdio: 'pipe' });
+    execFileSync('tar', ['xzf', tarPath, '-C', destDir], { stdio: 'pipe' });
   }
 
   private async fetchSecrets(token: string): Promise<Record<string, string>> {
@@ -353,7 +353,7 @@ export class DeployExecutor {
   private swapSymlink(linkPath: string, targetPath: string): void {
     if (process.platform === 'win32') {
       if (existsSync(linkPath)) rmSync(linkPath, { recursive: true });
-      execSync(`mklink /J "${linkPath}" "${targetPath}"`, { shell: 'cmd.exe' });
+      symlinkSync(targetPath, linkPath, 'junction');
     } else {
       const tmpLink = linkPath + '.tmp';
       if (existsSync(tmpLink)) unlinkSync(tmpLink);

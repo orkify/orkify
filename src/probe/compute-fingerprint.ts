@@ -22,10 +22,11 @@ export function parseFunctionName(
     if (!line.includes(needle) && !(fileUrlNeedle && line.includes(fileUrlNeedle))) continue;
 
     // Must be an actual stack frame line (starts with "at")
-    const m = line.match(/^\s*at\s+(.+?)\s+[(]/);
-    if (!m) continue; // Not a frame line or bare path — keep searching
-
-    let name = m[1];
+    const text = line.trimStart();
+    if (!/^at\s/.test(text)) continue;
+    const rest = text.slice(2).trimStart();
+    let name = rest.slice(0, Math.max(0, rest.search(/\s\(/))).trimEnd();
+    if (!name) continue; // Bare path — keep searching
 
     // Strip "async " prefix
     if (name.startsWith('async ')) {

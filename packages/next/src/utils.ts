@@ -11,7 +11,26 @@ export interface StackFrame {
   column: number;
 }
 
-const STACK_LINE_RE = /at\s+(?:.*?\s+)?\(?(.+?):(\d+):(\d+)\)?$/;
+/**
+ * Read `file:line:column` from a V8 stack line such as `at fn (file:1:2)`.
+ * Takes the line apart step by step: anyone can send a stack, and one regex for
+ * the whole line needs minutes for a line with many spaces.
+ */
+export function parseFrameLocation(line: string): null | StackFrame {
+  const position = /:(\d+):(\d+)\)?$/.exec(line);
+  if (!position) return null;
+  const head = line.slice(0, position.index);
+  const at = head.search(/at\s/);
+  if (at === -1) return null;
+
+  // The file follows the first word, if there is one, and an optional "("
+  const rest = head.slice(at + 2).trimStart();
+  const gap = rest.search(/\s/);
+  const location = (gap === -1 ? '' : rest.slice(gap).trimStart()) || rest;
+  const file = location.replace(/^\(/, '');
+  if (!file) return null;
+  return { file, line: parseInt(position[1], 10), column: parseInt(position[2], 10) };
+}
 
 /** URL schemes that indicate browser internals (skipped). */
 const BROWSER_INTERNAL_RE =
@@ -54,17 +73,17 @@ export function parseBrowserFrames(stack: string, cwd: string): StackFrame[] {
   if (!stack) return frames;
 
   for (const line of stack.split('\n')) {
-    const m = line.match(STACK_LINE_RE);
-    if (!m) continue;
+    const location = parseFrameLocation(line);
+    if (!location) continue;
 
-    const rawFile = m[1];
+    const rawFile = location.file;
 
     // Handle http/https URLs (browser stack traces)
     if (rawFile.startsWith('http://') || rawFile.startsWith('https://')) {
       const file = mapBrowserUrlToPath(rawFile, cwd);
       if (!file) continue;
       if (file.includes('node_modules')) continue;
-      frames.push({ file, line: parseInt(m[2], 10), column: parseInt(m[3], 10) });
+      frames.push({ ...location, file });
       if (frames.length >= 10) break;
       continue;
     }
@@ -73,7 +92,7 @@ export function parseBrowserFrames(stack: string, cwd: string): StackFrame[] {
     if (BROWSER_INTERNAL_RE.test(rawFile)) continue;
     if (rawFile.startsWith('node:') || rawFile.includes('node_modules')) continue;
 
-    frames.push({ file: rawFile, line: parseInt(m[2], 10), column: parseInt(m[3], 10) });
+    frames.push(location);
     if (frames.length >= 10) break;
   }
 

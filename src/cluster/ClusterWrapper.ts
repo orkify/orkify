@@ -626,7 +626,7 @@ function setupStickyServer(port: number): void {
           targetWorker = cachedWorker;
         } else {
           // Hash session to worker for consistent routing
-          const hash = createHash('md5').update(sessionId).digest('hex');
+          const hash = createHash('sha256').update(sessionId).digest('hex');
           const num = parseInt(hash.substring(0, 8), 16);
           const workerIndex = num % activeWorkers.length;
           targetWorker = activeWorkers[workerIndex];

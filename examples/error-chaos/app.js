@@ -158,13 +158,20 @@ const ERROR_TEMPLATES = [
   },
 ];
 
+const ERROR_TYPES = new Map(
+  [Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError].map((E) => [
+    E.name,
+    E,
+  ])
+);
+
 function pickRandom(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
 function triggerThrow(type, message) {
   if (message) {
-    const ErrorCtor = globalThis[type] || Error;
+    const ErrorCtor = ERROR_TYPES.get(type) || Error;
     throw new ErrorCtor(message);
   }
 
@@ -174,7 +181,7 @@ function triggerThrow(type, message) {
       match.make();
       return;
     }
-    throw new (globalThis[type] || Error)(`Triggered ${type} via /throw?type=${type}`);
+    throw new (ERROR_TYPES.get(type) || Error)(`Triggered ${type} via /throw?type=${type}`);
   }
 
   pickRandom(ERROR_TEMPLATES).make();
@@ -292,7 +299,7 @@ const server = createServer((req, res) => {
       return;
 
     case '/delayed': {
-      const ms = parseInt(url.searchParams.get('ms') || '1000', 10);
+      const ms = Math.min(parseInt(url.searchParams.get('ms') || '1000', 10) || 0, 60_000);
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end(`Will throw in ${ms}ms in worker ${WORKER_ID}...\n`);
       setTimeout(() => triggerThrow(type, message), ms);

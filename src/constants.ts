@@ -218,9 +218,13 @@ try {
       const frames = [];
       if (!stack) return frames;
       for (const l of stack.split("\\n")) {
-        const m = l.match(/at\\s+(?:.*?\\s+)?\\(?(.+?):(\\d+):(\\d+)\\)?$/);
-        if (m) {
-          let file = m[1];
+        const pos = /:(\\d+):(\\d+)\\)?$/.exec(l);
+        const head = pos ? l.slice(0, pos.index) : "";
+        const at = head.search(/at\\s/);
+        const rest = at === -1 ? "" : head.slice(at + 2).trimStart();
+        const gap = rest.search(/\\s/);
+        let file = ((gap === -1 ? "" : rest.slice(gap).trimStart()) || rest).replace(/^\\(/, "");
+        if (file) {
           if (file.startsWith("file://")) {
             try { file = fileURLToPath(file); } catch {}
           } else if (file.startsWith("webpack-internal://") || file.startsWith("webpack://")) {
@@ -230,7 +234,7 @@ try {
             continue;
           }
           if (!file.startsWith("node:") && !file.includes("node_modules")) {
-            frames.push({ file, line: parseInt(m[2],10), column: parseInt(m[3],10) });
+            frames.push({ file, line: parseInt(pos[1],10), column: parseInt(pos[2],10) });
             if (frames.length >= 10) break;
           }
         }

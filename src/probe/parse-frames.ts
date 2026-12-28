@@ -13,12 +13,12 @@
  * (it runs inside a data: URL and cannot import modules). Keep them in sync.
  */
 
+import { parseFrameLocation } from '@orkify/next/utils';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type { StackFrame } from '@orkify/next/utils';
 
-const STACK_LINE_RE = /at\s+(?:.*?\s+)?\(?(.+?):(\d+):(\d+)\)?$/;
 const WEBPACK_PREFIX_RE = /^webpack(?:-internal)?:\/\/\/(?:[^/]*\/)?/;
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]+:/i;
 
@@ -30,10 +30,10 @@ export function parseUserFrames(
   if (!stack) return frames;
 
   for (const line of stack.split('\n')) {
-    const m = line.match(STACK_LINE_RE);
-    if (!m) continue;
+    const location = parseFrameLocation(line);
+    if (!location) continue;
 
-    let file = m[1];
+    let { file } = location;
 
     // ESM file:// URLs → absolute path
     if (file.startsWith('file://')) {
@@ -58,7 +58,7 @@ export function parseUserFrames(
       continue;
     }
 
-    frames.push({ file, line: parseInt(m[2], 10), column: parseInt(m[3], 10) });
+    frames.push({ ...location, file });
     if (frames.length >= 10) break;
   }
 
