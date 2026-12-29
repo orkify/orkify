@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eventually, httpGet, orkify, sleep, waitForClusterReady } from './test-utils.js';
+import {
+  eventually,
+  httpGet,
+  orkify,
+  sleep,
+  waitForClusterReady,
+  waitForDaemonKilled,
+} from './test-utils.js';
 
 const ROOT = process.cwd();
 const CACHE_MODULE = pathToFileURL(join(ROOT, 'packages', 'cache', 'dist', 'index.js')).href;
@@ -13,14 +20,14 @@ function createTempDir(): string {
   return realpathSync(mkdtempSync(join(tmpdir(), 'orkify-cache-incr-test-')));
 }
 
-function writeIncrWorkerScript(dir: string, port: number): string {
+function writeIncrWorkerScript(dir: string, port: number, fileBacked = false): string {
   const scriptPath = join(dir, 'cache-incr-app.mjs');
   writeFileSync(
     scriptPath,
     `import { createServer } from 'node:http';
 import { cache } from '${CACHE_MODULE}';
 
-cache.configure({ fileBacked: false });
+cache.configure({ fileBacked: ${fileBacked} });
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -46,6 +53,14 @@ const server = createServer(async (req, res) => {
       const key = params.get('key');
       const idempotencyKey = params.get('idem');
       const value = await cache.incr(key, 1, { idempotencyKey });
+      res.writeHead(200);
+      res.end(JSON.stringify({ value, worker: wid }));
+    } else if (url.pathname === '/flood') {
+      // The incr is sent after the sets on the same channel, so the primary has
+      // handled the whole flood when it answers.
+      const count = Number(params.get('count'));
+      for (let i = 0; i < count; i++) cache.set('flood-' + i, i);
+      const value = await cache.incr(params.get('key'), 1, { timeoutMs: 25_000, maxAttempts: 1 });
       res.writeHead(200);
       res.end(JSON.stringify({ value, worker: wid }));
     } else if (url.pathname === '/get') {
@@ -176,4 +191,64 @@ describe('Cluster cache.incr', () => {
     );
     expect(r3.value).toBe(1);
   }, 30000);
+
+  it('a flood of set() calls does not reset a counter', async () => {
+    const key = `flooded-${Date.now()}`;
+    expect(JSON.parse((await httpGet(`http://localhost:${PORT}/incr?key=${key}`)).body).value).toBe(
+      1
+    );
+
+    // More fresh keys than the default maxEntries (10,000)
+    const { body } = await httpGet(`http://localhost:${PORT}/flood?key=${key}&count=10200`);
+    expect(JSON.parse(body).value).toBe(2);
+
+    // Every worker's local copy survived as well
+    const seen = new Set<string>();
+    await eventually(async () => {
+      const res = JSON.parse((await httpGet(`http://localhost:${PORT}/get?key=${key}`)).body);
+      expect(res.value).toBe(2);
+      seen.add(res.worker);
+      expect(seen.size).toBe(WORKERS);
+    });
+  }, 60000);
+});
+
+describe('Cluster cache.incr with the file-backed cache', () => {
+  const PORT = 4331;
+  const APP_NAME = 'test-cache-incr-fb';
+  let tempDir: string;
+
+  beforeAll(() => {
+    tempDir = createTempDir();
+    writeIncrWorkerScript(tempDir, PORT, true);
+  });
+
+  afterAll(() => {
+    try {
+      orkify(`delete ${APP_NAME}`);
+    } catch {
+      // ignore
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('continues counting after orkify kill and restart', async () => {
+    const start = async () => {
+      orkify(`up ${join(tempDir, 'cache-incr-app.mjs')} -n ${APP_NAME} -w ${WORKERS}`);
+      await waitForClusterReady(WORKERS, PORT, 90_000);
+    };
+    const incr = async () =>
+      JSON.parse((await httpGet(`http://localhost:${PORT}/incr-ttl?key=restart&ttlIfNew=600`)).body)
+        .value;
+
+    await start();
+    expect(await incr()).toBe(1);
+    expect(await incr()).toBe(2);
+
+    orkify('kill');
+    await waitForDaemonKilled(10000);
+
+    await start();
+    expect(await incr()).toBe(3);
+  }, 180000);
 });

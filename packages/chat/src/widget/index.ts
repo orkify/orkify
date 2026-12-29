@@ -1583,6 +1583,9 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
           if (res.status === 404) {
             threadId = null;
             localStorage.removeItem(`${storageId}_thread`);
+            // Start over, instead of showing the loading dots for good
+            messagesEl.querySelector('.orkify-loading')?.remove();
+            if (!messagesEl.querySelector('.orkify-msg')) renderGreeting();
           }
           return;
         }

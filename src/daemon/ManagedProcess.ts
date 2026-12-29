@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import pidusage from 'pidusage';
 import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
 import {
+  CACHE_FLUSH_TIMEOUT,
+  CLUSTER_STOP_MARGIN,
   ExecMode,
   LAUNCH_TIMEOUT,
   LOGS_DIR,
@@ -16,6 +18,10 @@ import {
   ProcessStatus,
 } from '../constants.js';
 import { RotatingWriter } from './RotatingWriter.js';
+import { isCrash } from './worker-exit.js';
+
+/** How long a stop still waits for the exit after SIGKILL. */
+const SIGKILL_EXIT_WAIT = 5000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -75,6 +81,7 @@ export class ManagedProcess extends EventEmitter {
   private detectedPort: number | undefined;
   readonly cronSecret: string | undefined;
   private primaryRestarts = 0;
+  private restartTimer: NodeJS.Timeout | null = null;
   private lastMemoryRestart = 0;
   private workerMemoryCooldowns = new Map<number, number>();
   private memoryRestartingWorkers = new Set<number>();
@@ -307,7 +314,7 @@ export class ManagedProcess extends EventEmitter {
 
     child.on('exit', (code, signal) => {
       this.clearForkLaunchTimer();
-      this.emit('worker:exit', { workerId: 0, code, signal });
+      this.emit('worker:exit', { workerId: 0, code, signal, expected: this.isShuttingDown });
 
       if (!this.isShuttingDown) {
         // Clean exit (code 0, no signal) is not a crash — don't restart or count
@@ -336,7 +343,7 @@ export class ManagedProcess extends EventEmitter {
             this.config.restartDelay * Math.pow(2, this.forkRestarts - 1),
             15000
           );
-          setTimeout(() => {
+          this.restartTimer = setTimeout(() => {
             if (!this.isShuttingDown) {
               this.startFork().catch((err) => this.logRestartFailure(err));
             }
@@ -507,6 +514,7 @@ export class ManagedProcess extends EventEmitter {
             workerId: exitedWorkerId,
             code: msg.code as null | number,
             signal: msg.signal as null | string,
+            expected: this.isShuttingDown || msg.expected === true,
           });
           break;
         }
@@ -596,6 +604,10 @@ export class ManagedProcess extends EventEmitter {
     primary.on('exit', (code, signal) => {
       this.clusterWorkers.clear();
       this.emit('primary:exit', { code, signal });
+      const exit = { code, signal, expected: this.isShuttingDown };
+      if (!this.isShuttingDown && isCrash(exit)) {
+        this.emit('worker:exit', { workerId: -1, ...exit });
+      }
 
       if (!this.isShuttingDown) {
         this.primaryRestarts++;
@@ -610,7 +622,7 @@ export class ManagedProcess extends EventEmitter {
             this.config.restartDelay * Math.pow(2, this.primaryRestarts - 1),
             15000
           );
-          setTimeout(() => {
+          this.restartTimer = setTimeout(() => {
             if (!this.isShuttingDown) {
               this.startCluster().catch((err) => this.logRestartFailure(err));
             }
@@ -712,6 +724,13 @@ export class ManagedProcess extends EventEmitter {
     if (timer) {
       clearTimeout(timer);
       this.launchTimers.delete(workerId);
+    }
+  }
+
+  private clearRestartTimer(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
     }
   }
 
@@ -884,6 +903,7 @@ export class ManagedProcess extends EventEmitter {
     this.isShuttingDown = true;
     this.clearForkLaunchTimer();
     this.clearAllLaunchTimers();
+    this.clearRestartTimer();
 
     if (this.statsInterval) {
       clearInterval(this.statsInterval);
@@ -916,6 +936,7 @@ export class ManagedProcess extends EventEmitter {
     this.isShuttingDown = true;
     this.clearForkLaunchTimer();
     this.clearAllLaunchTimers();
+    this.clearRestartTimer();
 
     if (this.statsInterval) {
       clearInterval(this.statsInterval);
@@ -941,13 +962,26 @@ export class ManagedProcess extends EventEmitter {
 
   private async stopFork(opts?: { persistCache?: boolean }): Promise<void> {
     const child = this.forkProcess;
-    if (!child) return;
+    if (!child || hasExited(child)) {
+      this.forkProcess = null;
+      return;
+    }
+
+    // An app that uses the cache reports its size with the metrics. Only that
+    // one gets time to write it to disk; the others would not answer anyway.
+    const usesCache = this.forkStats.cacheSize !== undefined;
+    const flushTimeout = usesCache ? CACHE_FLUSH_TIMEOUT : 1000;
+    const flushWait = usesCache ? CACHE_FLUSH_TIMEOUT + 2000 : 2000;
+    const extraTime = opts?.persistCache && usesCache ? flushWait : 0;
 
     return new Promise((resolve) => {
+      // Resolve on exit: until then the process still counts as being stopped.
+      // SIGKILL cannot be refused, but a process stuck in the kernel can outlive
+      // it for a while, and a stop must not wait for that forever.
       const timeout = setTimeout(() => {
         child.kill('SIGKILL');
-        resolve();
-      }, this.config.killTimeout);
+        setTimeout(resolve, SIGKILL_EXIT_WAIT).unref();
+      }, this.config.killTimeout + extraTime);
 
       child.once('exit', () => {
         clearTimeout(timeout);
@@ -956,7 +990,7 @@ export class ManagedProcess extends EventEmitter {
       });
 
       if (opts?.persistCache && child.connected) {
-        const flushTimer = setTimeout(() => child.kill('SIGTERM'), 2000);
+        const flushTimer = setTimeout(() => child.kill('SIGTERM'), flushWait);
 
         child.once('message', (msg: unknown) => {
           const m = msg as { __orkify?: boolean; type?: string };
@@ -966,7 +1000,7 @@ export class ManagedProcess extends EventEmitter {
         });
 
         try {
-          child.send({ __orkify: true, type: 'cache:flush' });
+          child.send({ __orkify: true, type: 'cache:flush', timeoutMs: flushTimeout });
         } catch {
           clearTimeout(flushTimer);
           child.kill('SIGTERM');
@@ -979,13 +1013,23 @@ export class ManagedProcess extends EventEmitter {
 
   private async stopCluster(opts?: { persistCache?: boolean }): Promise<void> {
     const primary = this.clusterPrimary;
-    if (!primary) return;
+    if (!primary || hasExited(primary)) {
+      this.clusterPrimary = null;
+      return;
+    }
+
+    const flushTime = opts?.persistCache ? CACHE_FLUSH_TIMEOUT : 0;
 
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        primary.kill('SIGKILL');
-        resolve();
-      }, this.config.killTimeout + 5000); // Extra time for workers
+      // Resolve on exit: until then the primary still counts as being stopped
+      // (see stopFork for why there is a limit after SIGKILL)
+      const timeout = setTimeout(
+        () => {
+          primary.kill('SIGKILL');
+          setTimeout(resolve, SIGKILL_EXIT_WAIT).unref();
+        },
+        this.config.killTimeout + CLUSTER_STOP_MARGIN + flushTime
+      );
 
       primary.once('exit', () => {
         clearTimeout(timeout);
@@ -1238,6 +1282,11 @@ export class ManagedProcess extends EventEmitter {
     }
     return !!this.clusterPrimary && !this.isShuttingDown;
   }
+}
+
+/** During the backoff before a restart, the reference still points at the dead process. */
+function hasExited(child: ChildProcess): boolean {
+  return typeof child.exitCode === 'number' || typeof child.signalCode === 'string';
 }
 
 function formatBytes(bytes: number): string {

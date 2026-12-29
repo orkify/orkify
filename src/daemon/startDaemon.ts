@@ -44,6 +44,7 @@ import { getOrkifyConfig } from '../deploy/config.js';
 import { DeployExecutor } from '../deploy/DeployExecutor.js';
 import { type ClientConnection, DaemonServer } from '../ipc/DaemonServer.js';
 import { createResponse } from '../ipc/protocol.js';
+import { maxShutdownTime } from '../ipc/shutdown-time.js';
 import { RemoteConfigVerifier } from '../mcp/auth.js';
 import { type McpHttpServer, startMcpHttpServer } from '../mcp/http.js';
 import { createPidFile } from '../pid-file.js';
@@ -576,6 +577,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
           }
         }
       } else {
+        if (!foreground) {
+          // Every step has its own time limit. This is for the case that one still
+          // hangs: a daemon that only half stopped must not stay around.
+          setTimeout(() => {
+            console.error('Graceful shutdown took too long, forcing exit');
+            orchestrator.forceShutdown();
+            // Released already? Then the files can belong to the next daemon.
+            if (pidLockFd !== null) cleanup();
+            process.exit(1);
+          }, maxShutdownTime(orchestrator.getRunningConfigs())).unref();
+        }
         await gracefulShutdown({ persistCache: true });
         if (!foreground) {
           process.exit(0);
@@ -781,13 +793,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   }
 
   // Guard against concurrent shutdown sequences
-  let isShuttingDown = false;
+  let shutdownPromise: Promise<void> | undefined;
   let skipServerStop = false;
 
-  async function gracefulShutdown(opts?: { persistCache?: boolean }): Promise<void> {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
+  /** A second caller waits for the shutdown that is already running, instead of exiting early. */
+  function gracefulShutdown(opts?: { persistCache?: boolean }): Promise<void> {
+    shutdownPromise ??= runShutdown(opts);
+    return shutdownPromise;
+  }
 
+  async function runShutdown(opts?: { persistCache?: boolean }): Promise<void> {
     try {
       clearInterval(alertInterval);
       cronScheduler.shutdown();

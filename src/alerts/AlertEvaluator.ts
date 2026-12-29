@@ -1,6 +1,7 @@
 import { hostname } from 'node:os';
 import type { ConfigStore } from '../config/ConfigStore.js';
 import type { TelemetryAlertEvent, TelemetryMetricsSnapshot } from '../types/index.js';
+import { TELEMETRY_MAX_ALERTS } from '../constants.js';
 
 interface AlertState {
   consecutiveViolations: number;
@@ -13,6 +14,7 @@ const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export class AlertEvaluator {
   private states = new Map<string, AlertState>();
   private buffer: TelemetryAlertEvent[] = [];
+  private dropped = 0;
   private knownRuleIds = new Set<string>();
   private host = hostname();
 
@@ -132,6 +134,8 @@ export class AlertEvaluator {
         this.states.delete(key);
       }
     }
+
+    this.capBuffer();
   }
 
   drainAlerts(): TelemetryAlertEvent[] {
@@ -141,7 +145,23 @@ export class AlertEvaluator {
   }
 
   restoreAlerts(alerts: TelemetryAlertEvent[]): void {
-    this.buffer.unshift(...alerts);
+    this.buffer = [...alerts, ...this.buffer];
+    this.capBuffer();
+  }
+
+  /** Number of alerts dropped because the buffer was full, since the last call. */
+  takeDroppedCount(): number {
+    const dropped = this.dropped;
+    this.dropped = 0;
+    return dropped;
+  }
+
+  /** Keep only the newest alerts. */
+  private capBuffer(): void {
+    const excess = this.buffer.length - TELEMETRY_MAX_ALERTS;
+    if (excess <= 0) return;
+    this.buffer.splice(0, excess);
+    this.dropped += excess;
   }
 }
 

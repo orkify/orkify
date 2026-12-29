@@ -7,6 +7,7 @@ import { deserialize, serialize, type Serialized } from './serialize.js';
 
 /** On-disk format — values are encoded as { data, encoding } */
 interface DiskEntry {
+  counter?: true;
   expiresAt?: number;
   tags?: string[];
   value: Serialized;
@@ -38,6 +39,7 @@ export class CachePersistence {
       if (entry.tags && entry.tags.length > 0) {
         disk.tags = entry.tags;
       }
+      if (entry.counter) disk.counter = true;
       return [key, disk];
     });
 
@@ -71,6 +73,7 @@ export class CachePersistence {
           if (entry.tags) {
             result.tags = entry.tags;
           }
+          if (entry.counter) result.counter = true;
           return [key, result] as [string, SerializedCacheEntry];
         });
 

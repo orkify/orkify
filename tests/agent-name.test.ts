@@ -10,6 +10,7 @@ const mockAgentNameFile = join(tmpDir, 'agent-name');
 vi.mock('../src/constants.js', () => ({
   ORKIFY_HOME: tmpDir,
   AGENT_NAME_FILE: mockAgentNameFile,
+  TELEMETRY_MAX_AGENT_NAME_LENGTH: 300,
 }));
 
 // Import after mock setup
@@ -36,6 +37,24 @@ describe('getAgentName', () => {
   it('returns env var when ORKIFY_AGENT_NAME is set', () => {
     process.env.ORKIFY_AGENT_NAME = 'my-custom-agent';
     expect(getAgentName()).toBe('my-custom-agent');
+  });
+
+  it.each(['env var', 'file'])('shortens a too long name from the %s and warns once', (source) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // 299 characters plus an emoji: the limit falls inside its surrogate pair
+    const tooLong = 'a'.repeat(299) + '\u{1F600}';
+    if (source === 'file') writeFileSync(mockAgentNameFile, tooLong, 'utf8');
+    else process.env.ORKIFY_AGENT_NAME = tooLong;
+
+    expect(getAgentName()).toBe('a'.repeat(299));
+    expect(getAgentName()).toBe('a'.repeat(299));
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('keeps a name of exactly the maximum length', () => {
+    process.env.ORKIFY_AGENT_NAME = 'a'.repeat(300);
+    expect(getAgentName()).toBe('a'.repeat(300));
   });
 
   it('reads from file when it exists', () => {

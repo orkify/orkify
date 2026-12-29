@@ -27,6 +27,10 @@ export const SOCKET_PATH = getSocketPath();
 // Timeouts (in milliseconds)
 export const DAEMON_STARTUP_TIMEOUT = 15000;
 export const KILL_TIMEOUT = 5000;
+/** Extra time for the cluster primary to stop its workers after their own kill timeout. */
+export const CLUSTER_STOP_MARGIN = 5000;
+/** How long a process may take to write its cache to disk when the daemon stops. */
+export const CACHE_FLUSH_TIMEOUT = 10_000;
 export const LAUNCH_TIMEOUT = 30_000;
 export const IPC_CONNECT_TIMEOUT = 3000;
 export const IPC_RESPONSE_TIMEOUT = 120000; // 2 minutes for long operations like reload
@@ -327,3 +331,17 @@ export const TELEMETRY_LOG_FLUSH_MAX_LINES = 20;
 export const TELEMETRY_LOG_MAX_LINE_LENGTH = 4000;
 /** Serialized-payload ceiling. The ingest proxy rejects bodies > 1 MiB; stay at half for headroom. */
 export const TELEMETRY_MAX_PAYLOAD_BYTES = 512 * 1024;
+
+// What the ingest API accepts per request. These mirror the server: it keeps only
+// the newest items of a longer list and rejects the request if an identifier is longer.
+export const TELEMETRY_MAX_ERRORS = 500;
+export const TELEMETRY_MAX_EVENTS = 1000;
+export const TELEMETRY_MAX_METRICS = 1000;
+export const TELEMETRY_MAX_LOGS = 5000;
+export const TELEMETRY_MAX_ALERTS = 1000;
+export const TELEMETRY_MAX_LAST_LOGS = 100; // per event or error
+export const TELEMETRY_MAX_SOURCE_FRAMES = 20; // per error
+export const TELEMETRY_MAX_HOSTNAME_LENGTH = 255;
+export const TELEMETRY_MAX_AGENT_NAME_LENGTH = 300;
+export const TELEMETRY_MAX_MACHINE_ID_LENGTH = 128;
+export const TELEMETRY_MAX_PROCESS_NAME_LENGTH = 256;

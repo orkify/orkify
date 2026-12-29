@@ -6,7 +6,6 @@ import type { Orchestrator } from '../daemon/Orchestrator.js';
 import type {
   DeployStatus,
   ProjectConfig,
-  TelemetryAlertEvent,
   TelemetryConfig,
   TelemetryErrorEvent,
   TelemetryEvent,
@@ -23,14 +22,20 @@ import {
   TELEMETRY_LOG_MAX_LINE_LENGTH,
   TELEMETRY_LOG_RING_SIZE,
   TELEMETRY_MAX_BATCH_SIZE,
+  TELEMETRY_MAX_EVENTS,
+  TELEMETRY_MAX_HOSTNAME_LENGTH,
+  TELEMETRY_MAX_MACHINE_ID_LENGTH,
   TELEMETRY_MAX_PAYLOAD_BYTES,
   TELEMETRY_METRICS_INTERVAL,
   TELEMETRY_REQUEST_TIMEOUT,
 } from '../constants.js';
+import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { getMachineId } from '../machine-id.js';
 import { computeFingerprint, parseFunctionName } from '../probe/compute-fingerprint.js';
 import { resolveSourceMaps } from '../probe/resolve-sourcemaps.js';
+import { truncate } from '../truncate.js';
 import { fitPayloadToBudget } from './payload-budget.js';
+import { limitPayload, type TelemetryBatch } from './payload-limits.js';
 
 /** Statuses meaning "this exact body is unacceptable" — retrying it can never succeed. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
@@ -56,6 +61,7 @@ export class TelemetryReporter extends EventEmitter {
   private rateLimitedStreak = false;
   private subscriptionInactiveStreak = false;
   private payloadRejectedStreak = false;
+  private limitExceededStreak = false;
   /** Previous cumulative cache counters per worker — keyed by "processName:workerId" */
   private prevCacheCounters = new Map<string, { hits: number; misses: number }>();
 
@@ -70,9 +76,10 @@ export class TelemetryReporter extends EventEmitter {
     this.orchestrator = orchestrator;
     this.configStore = configStore ?? null;
     this.alertEvaluator = alertEvaluator ?? null;
-    this.hostName = hostname();
+    this.hostName = truncate(hostname(), TELEMETRY_MAX_HOSTNAME_LENGTH);
     this.agentName = getAgentName();
-    this.machineId = getMachineId();
+    const machineId = getMachineId();
+    this.machineId = machineId && truncate(machineId, TELEMETRY_MAX_MACHINE_ID_LENGTH);
     this.hostInfo = {
       os: platform(),
       arch: arch(),
@@ -125,8 +132,8 @@ export class TelemetryReporter extends EventEmitter {
 
     this.orchestrator.on(
       'worker:exit',
-      (data: { processName: string; workerId: number; code: number; signal: null | string }) => {
-        if (data.code !== 0 && data.code !== null) {
+      (data: WorkerExit & { processName: string; workerId: number }) => {
+        if (isCrash(data)) {
           const lastLogs = this.getWorkerLogs(data.processName, data.workerId);
           this.pushEvent('worker:crash', data.processName, {
             workerId: data.workerId,
@@ -442,10 +449,15 @@ export class TelemetryReporter extends EventEmitter {
       }
     }
 
+    // Stay within the server's per-request item limits. Older items that do not
+    // fit wait in the buffers for the next flush.
+    const { payload: limited, overflow, shortened } = limitPayload(payload);
+    const droppedAlerts = this.alertEvaluator?.takeDroppedCount() ?? 0;
+
     // Keep the body under the ingest size limit. Without this, one oversized
     // batch (big crash context, log burst) is rejected with 413, restored, and
     // resent forever — blocking ALL telemetry, heartbeats included.
-    const fitted = fitPayloadToBudget(payload, TELEMETRY_MAX_PAYLOAD_BYTES);
+    const fitted = fitPayloadToBudget(limited, TELEMETRY_MAX_PAYLOAD_BYTES);
     const sent = fitted.payload;
     if (fitted.droppedLogs > 0 || fitted.slimmedErrors > 0 || fitted.droppedErrors > 0) {
       const counts = {
@@ -458,15 +470,17 @@ export class TelemetryReporter extends EventEmitter {
           `${counts.droppedLogs} log line(s), slimmed ${counts.slimmedErrors} error(s), ` +
           `dropped ${counts.droppedErrors} error(s).`
       );
-      sent.events = [
-        ...sent.events,
-        {
-          type: 'telemetry:payload_trimmed',
-          processName: '__agent__',
-          timestamp: Date.now(),
-          details: counts,
-        },
-      ];
+      const trimmedEvent: TelemetryEvent = {
+        type: 'telemetry:payload_trimmed',
+        processName: '__agent__',
+        timestamp: Date.now(),
+        details: counts,
+      };
+      if (sent.events.length < TELEMETRY_MAX_EVENTS) {
+        sent.events = [...sent.events, trimmedEvent];
+      } else {
+        this.events.push(trimmedEvent);
+      }
     }
 
     try {
@@ -510,14 +524,18 @@ export class TelemetryReporter extends EventEmitter {
               `Telemetry batch rejected (${response.status} ${response.statusText}) — dropping it. ${body}`
             );
           }
+          this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow), shortened);
           return;
         } else {
           console.error(
             `Telemetry flush failed: ${response.status} ${response.statusText} ${body}`
           );
         }
-        this.restoreBuffers(sent.events, sent.metrics, sent.errors, sent.logs, alertsToSend);
+        this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow, sent), shortened);
       } else {
+        const dropped = droppedAlerts + this.restoreBuffers(overflow);
+        if (dropped + shortened === 0) this.limitExceededStreak = false;
+        this.warnLimitExceeded(dropped, shortened);
         this.rateLimitedStreak = false;
         this.payloadRejectedStreak = false;
         // Parse response for pending commands and config sync
@@ -556,7 +574,7 @@ export class TelemetryReporter extends EventEmitter {
       }
     } catch (err) {
       console.error('Telemetry flush error:', err instanceof Error ? err.message : err);
-      this.restoreBuffers(sent.events, sent.metrics, sent.errors, sent.logs, alertsToSend);
+      this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow, sent), shortened);
     }
   }
 
@@ -619,22 +637,41 @@ export class TelemetryReporter extends EventEmitter {
     return result;
   }
 
-  private restoreBuffers(
-    events: TelemetryEvent[],
-    metrics: TelemetryMetricsSnapshot[],
-    errors: TelemetryErrorEvent[],
-    logs: TelemetryLogEntry[],
-    alerts?: TelemetryAlertEvent[]
-  ): void {
-    const maxSize = TELEMETRY_MAX_BATCH_SIZE * 2;
-    this.events = [...events, ...this.events].slice(-maxSize);
-    this.metrics = [...metrics, ...this.metrics].slice(-maxSize);
-    this.errors = [...errors, ...this.errors].slice(-maxSize);
-    // Restore logs back to flush buffer (prepend so they'll be sent first next time)
-    this.logFlushBuffer = [...logs, ...this.logFlushBuffer].slice(-maxSize);
-    // Re-queue unsent alerts back into the evaluator's buffer
-    if (alerts && alerts.length > 0 && this.alertEvaluator) {
-      this.alertEvaluator.restoreAlerts(alerts);
+  /**
+   * Put unsent items back in front of what was buffered meanwhile: first the
+   * overflow of the flush, then (if the send failed) the newer items it carried.
+   * Returns how many of the oldest items had to be dropped to keep the buffers bounded.
+   */
+  private restoreBuffers(overflow: TelemetryBatch, unsent?: Partial<TelemetryBatch>): number {
+    let dropped = 0;
+    function merge<T>(older: T[], newer: T[] = [], buffered: T[] = []): T[] {
+      const all = [...older, ...newer, ...buffered];
+      const kept = all.slice(-TELEMETRY_MAX_BATCH_SIZE * 2);
+      dropped += all.length - kept.length;
+      return kept;
     }
+
+    this.events = merge(overflow.events, unsent?.events, this.events);
+    this.metrics = merge(overflow.metrics, unsent?.metrics, this.metrics);
+    this.errors = merge(overflow.errors, unsent?.errors, this.errors);
+    this.logFlushBuffer = merge(overflow.logs, unsent?.logs, this.logFlushBuffer);
+
+    // Alerts go back to the evaluator, which has its own cap
+    const alerts = [...overflow.alerts, ...(unsent?.alerts ?? [])];
+    if (alerts.length > 0 && this.alertEvaluator) {
+      this.alertEvaluator.restoreAlerts(alerts);
+      dropped += this.alertEvaluator.takeDroppedCount();
+    }
+    return dropped;
+  }
+
+  /** Warn once per streak; the streak ends with the first successful flush that lost nothing. */
+  private warnLimitExceeded(dropped: number, shortened: number): void {
+    if (dropped + shortened === 0 || this.limitExceededStreak) return;
+    this.limitExceededStreak = true;
+    console.warn(
+      `Telemetry limits reached — dropped the ${dropped} oldest item(s), ` +
+        `shortened ${shortened} item(s). Not logged again until a flush loses nothing.`
+    );
   }
 }

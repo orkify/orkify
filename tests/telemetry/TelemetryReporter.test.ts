@@ -233,6 +233,33 @@ describe('TelemetryReporter', () => {
       expect(crashEvent.exitCode).toBe(1);
     });
 
+    it('reports a worker killed from outside as a crash, a stopped one as an exit', async () => {
+      reporter.start();
+      const emitter = orchestrator as unknown as EventEmitter;
+      const exit = { processName: 'app', workerId: 0, code: null, signal: 'SIGKILL' };
+
+      emitter.emit('log', { processName: 'app', workerId: 0, type: 'out', data: 'last words' });
+      emitter.emit('worker:exit', { ...exit, expected: false });
+      emitter.emit('worker:exit', { ...exit, expected: true });
+      emitter.emit('worker:exit', { ...exit, signal: 'SIGTERM', expected: false });
+
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const { events } = JSON.parse(fetchSpy.mock.calls[0][1].body);
+      expect(events).toHaveLength(3);
+      expect(events[0]).toEqual({
+        type: 'worker:crash',
+        processName: 'app',
+        timestamp: expect.any(Number),
+        workerId: 0,
+        exitCode: null,
+        signal: 'SIGKILL',
+        lastLogs: ['last words'],
+      });
+      expect(events[1]).toMatchObject({ type: 'worker:exit', signal: 'SIGKILL' });
+      expect(events[2]).toMatchObject({ type: 'worker:exit', signal: 'SIGTERM' });
+    });
+
     it('clears log ring after attaching to crash event', async () => {
       reporter.start();
 

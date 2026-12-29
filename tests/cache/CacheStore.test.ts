@@ -688,21 +688,23 @@ describe('CacheStore', () => {
       expect(deleted).toEqual(['counter']);
     });
 
-    it('updates lastAccessedAt so it is not falsely evicted as cold', () => {
+    it('turns a set() entry into a counter that no longer competes for LRU space', () => {
       const small = new CacheStore({ maxEntries: 2 });
 
-      small.set('a', 1);
-      vi.advanceTimersByTime(10);
       small.set('counter', 0);
       vi.advanceTimersByTime(10);
-
-      // Bump counter — should refresh its LRU position
       small.incr('counter');
       vi.advanceTimersByTime(10);
 
-      // Insert third entry: 'a' should be evicted, not 'counter'
+      small.set('a', 1);
+      vi.advanceTimersByTime(10);
+      small.set('b', 2);
+      vi.advanceTimersByTime(10);
+      expect(small.get('a')).toBe(1); // counter does not use one of the two slots
+      vi.advanceTimersByTime(10);
+
       small.set('c', 3);
-      expect(small.get('a')).toBeUndefined();
+      expect(small.get('b')).toBeUndefined();
       expect(small.get('counter')).toBe(1);
 
       small.destroy();

@@ -29,6 +29,7 @@ import type {
   TelemetryConfig,
 } from '../types/index.js';
 import { DEPLOY_CRASH_WINDOW_DEFAULT, DEPLOY_META_FILE, ORKIFY_DEPLOYS_DIR } from '../constants.js';
+import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { detectFramework } from '../detect/framework.js';
 import { getOrkifyConfig } from './config.js';
 import { stashNextSourceMaps } from './sourcemaps.js';
@@ -366,8 +367,8 @@ export class DeployExecutor {
     return new Promise((resolve) => {
       let settled = false;
 
-      const onExit = (data: { code: number }) => {
-        if (!settled && data.code !== 0 && data.code !== null) {
+      const onExit = (data: WorkerExit) => {
+        if (!settled && isCrash(data)) {
           settled = true;
           clearTimeout(timer);
           this.orchestrator.removeListener('worker:exit', onExit);

@@ -1,9 +1,10 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import type { McpStartPayload, ProcessConfig, ProcessInfo } from '../../types/index.js';
+import type { ProcessInfo } from '../../types/index.js';
 import { IPCMessageType } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
 import { restoreDaemon } from '../../ipc/restoreDaemon.js';
+import { type DaemonState, stopDaemon } from '../../ipc/stopDaemon.js';
 
 export const daemonReloadCommand = new Command('daemon-reload')
   .description('Reload the daemon to pick up new code')
@@ -11,27 +12,18 @@ export const daemonReloadCommand = new Command('daemon-reload')
     try {
       // 1. Kill the daemon and capture its state (env vars + process configs + MCP)
       console.log(chalk.blue('⟳ Stopping daemon...'));
-      let daemonEnv: Record<string, string> = {};
-      let processes: ProcessConfig[] = [];
-      let savedMcpOptions: McpStartPayload | undefined;
+      let state: DaemonState = {};
       try {
-        const killResponse = await daemonClient.request(IPCMessageType.KILL_DAEMON);
-        const data = killResponse.data as {
-          env?: Record<string, string>;
-          processes?: ProcessConfig[];
-          mcpOptions?: McpStartPayload;
-        };
-        if (data?.env) daemonEnv = data.env;
-        if (data?.processes) processes = data.processes;
-        if (data?.mcpOptions) savedMcpOptions = data.mcpOptions;
-      } catch {
-        // Connection close is expected when daemon shuts down
+        state = await stopDaemon(daemonClient);
+      } catch (err) {
+        // The daemon closing the connection before it answers is fine
+        if (!(err as Error).message.includes('Connection closed')) throw err;
       }
       daemonClient.disconnect();
 
       // 2. Start new daemon and restore processes from in-memory configs
       console.log(chalk.blue('⟳ Starting new daemon and restoring processes...'));
-      const resResponse = await restoreDaemon(daemonClient, processes, daemonEnv);
+      const resResponse = await restoreDaemon(daemonClient, state.processes ?? [], state.env ?? {});
 
       if (resResponse.success) {
         const results = resResponse.data as ProcessInfo[];
@@ -50,6 +42,7 @@ export const daemonReloadCommand = new Command('daemon-reload')
       }
 
       // 3. Restore MCP HTTP server if it was running
+      const savedMcpOptions = state.mcpOptions;
       if (savedMcpOptions) {
         try {
           const mcpResponse = await daemonClient.request(IPCMessageType.MCP_START, savedMcpOptions);

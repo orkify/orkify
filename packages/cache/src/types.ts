@@ -1,6 +1,7 @@
 export interface CacheConfig {
   defaultTtl?: number; // seconds, undefined = no expiry
   fileBacked?: boolean; // file-backed cold layer (default: true)
+  maxCounters?: number; // cap for incr() entries, separate from maxEntries
   maxEntries?: number;
   maxMemorySize?: number; // bytes — triggers byte-based LRU when set
   maxValueSize?: number; // bytes
@@ -29,6 +30,7 @@ export interface CacheEntry {
 }
 
 export interface SerializedCacheEntry {
+  counter?: true; // created by incr(). Older versions neither send nor read this field.
   expiresAt?: number;
   tags?: string[];
   value: unknown;
@@ -48,6 +50,7 @@ export interface CacheEntryMeta {
 
 export interface ICacheStore {
   applyDelete(key: string): void;
+  applyIncr(key: string, value: number, expiresAt?: number, tags?: string[]): void;
   applySet(key: string, value: unknown, expiresAt?: number, tags?: string[]): void;
   applySnapshot(snapshot: CacheSnapshot): void;
   applyTagTimestamp(tag: string, timestamp: number): void;
@@ -69,6 +72,7 @@ export interface ICacheStore {
     tags?: string[],
     precomputedByteSize?: number
   ): void;
+  setMaxCounters(max: number): void;
   stats(): CacheStats;
 }
 

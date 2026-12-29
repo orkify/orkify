@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
 import { ExecMode } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
-import { appReady } from './wait-for.js';
+import { appReady, eventually } from './wait-for.js';
 
 describe('ManagedProcess edge cases', () => {
   let tempDir: string;
@@ -122,6 +122,129 @@ describe('ManagedProcess edge cases', () => {
 
       await container.stop();
     }, 10000);
+  });
+
+  describe('exits caused by a signal', () => {
+    type Exit = { code: null | number; expected: boolean; signal: null | string; workerId: number };
+
+    function track(container: ManagedProcess): Exit[] {
+      const exits: Exit[] = [];
+      container.on('worker:exit', (exit: Exit) => exits.push(exit));
+      return exits;
+    }
+
+    function createCluster(): { container: ManagedProcess; exits: Exit[]; primary: EventEmitter } {
+      const container = new ManagedProcess(
+        0,
+        createConfig({ workerCount: 2, execMode: ExecMode.CLUSTER, restartDelay: 60_000 })
+      );
+      const primary = Object.assign(new EventEmitter(), {
+        pid: 99999,
+        connected: true,
+        kill: vi.fn(),
+        send: vi.fn(),
+        stdout: null,
+        stderr: null,
+      });
+      const internal = container as unknown as {
+        clusterPrimary: unknown;
+        setupClusterHandlers: (p: unknown) => void;
+      };
+      internal.clusterPrimary = primary;
+      internal.setupClusterHandlers(primary);
+      return { container, exits: track(container), primary };
+    }
+
+    it('fork mode: marks only a deliberate stop as expected', async () => {
+      const container = new ManagedProcess(0, createConfig());
+      const exits = track(container);
+      await container.start();
+      await appReady(container);
+
+      const { pid } = container.getInfo().workers[0];
+      process.kill(pid, 'SIGKILL');
+      await eventually(() => expect(exits).toHaveLength(1));
+      expect(exits[0].expected).toBe(false);
+
+      await eventually(() => {
+        const [worker] = container.getInfo().workers;
+        expect(worker.pid).not.toBe(pid);
+        expect(worker.crashes).toBe(1);
+      });
+      await appReady(container);
+      await container.stop();
+      expect(exits).toHaveLength(2);
+      expect(exits[1].expected).toBe(true);
+    });
+
+    it('fork mode: a kill timeout during a restart is not a crash', async () => {
+      const stubborn = join(tempDir, 'stubborn.js');
+      writeFileSync(
+        stubborn,
+        `process.on('SIGTERM', () => {});
+         require('http').createServer().listen(0);`
+      );
+      const container = new ManagedProcess(
+        0,
+        createConfig({ script: stubborn, killTimeout: 200, restartDelay: 0 })
+      );
+      const exits = track(container);
+      await container.start();
+      await appReady(container);
+
+      await container.restart();
+      await appReady(container);
+
+      expect(exits).toEqual([expect.objectContaining({ workerId: 0, expected: true })]);
+      expect(container.getInfo().workers[0].crashes).toBe(0);
+      await container.stop();
+    });
+
+    it('stopping during the restart delay returns at once and cancels the restart', async () => {
+      const failing = join(tempDir, 'failing.js');
+      writeFileSync(failing, 'process.exit(1);');
+      const container = new ManagedProcess(
+        0,
+        // Waiting for either of these would exceed the time limit of the test
+        createConfig({ script: failing, killTimeout: 60_000, restartDelay: 14_000 })
+      );
+      const exits = track(container);
+      await container.start();
+      await eventually(() => expect(exits).toHaveLength(1));
+
+      await container.stop();
+
+      expect((container as unknown as { restartTimer: unknown }).restartTimer).toBeNull();
+    });
+
+    it('cluster mode: passes on whether the primary was stopping the worker', () => {
+      const { exits, primary } = createCluster();
+      const message = { type: 'worker:exit', code: null, signal: 'SIGKILL' };
+
+      primary.emit('message', { ...message, workerId: 0, pid: 1, expected: false });
+      primary.emit('message', { ...message, workerId: 1, pid: 2, expected: true });
+
+      expect(exits.map((exit) => exit.expected)).toEqual([false, true]);
+    });
+
+    it('cluster mode: reports the death of the primary itself as worker -1', async () => {
+      const { container, exits, primary } = createCluster();
+
+      primary.emit('exit', null, 'SIGKILL');
+
+      expect(exits).toEqual([{ workerId: -1, code: null, signal: 'SIGKILL', expected: false }]);
+      await container.forceKill();
+    });
+
+    it('cluster mode: a primary that ends during a stop is not reported', async () => {
+      const { container, exits, primary } = createCluster();
+
+      const stopped = container.stop();
+      primary.emit('exit', null, 'SIGKILL');
+      await stopped;
+
+      expect(exits).toEqual([]);
+    });
   });
 
   describe('fork mode launch timer', () => {

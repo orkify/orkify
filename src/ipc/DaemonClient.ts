@@ -310,7 +310,7 @@ export class DaemonClient {
    * Resolves when the socket emits 'close' (daemon shut down).
    * If the socket is already closed (or was never connected), resolves immediately.
    */
-  waitForClose(timeoutMs = 10_000): Promise<void> {
+  waitForClose(timeoutMs: number): Promise<void> {
     const closed = this.closedPromise;
     if (!closed) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {

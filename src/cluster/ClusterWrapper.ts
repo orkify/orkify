@@ -20,7 +20,7 @@ import { CachePrimary } from '@orkify/cache/primary';
 import cluster, { type Worker } from 'node:cluster';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
-import { METRICS_PROBE_IMPORT } from '../constants.js';
+import { CACHE_FLUSH_TIMEOUT, METRICS_PROBE_IMPORT } from '../constants.js';
 
 // Force round-robin scheduling on all platforms
 // By default, Windows uses "shared handle" where workers compete for connections,
@@ -55,6 +55,7 @@ interface WorkerState {
   pid: number;
   ready: boolean;
   stale: boolean;
+  stopping: boolean; // orkify is ending this worker, so its exit is not a crash
   startedAt: number;
 }
 
@@ -145,7 +146,14 @@ function setupCluster(): void {
       // are intermediate attempts that should not affect ManagedProcess state.
       // The old worker being stopped is NOT in this set, so its exit propagates normally.
       if (!reloadCandidateWorkerIds.has(worker.id) && process.send) {
-        process.send({ type: 'worker:exit', workerId: slotId, pid: state.pid, code, signal });
+        process.send({
+          type: 'worker:exit',
+          workerId: slotId,
+          pid: state.pid,
+          code,
+          signal,
+          expected: state.stopping,
+        });
       }
       reloadCandidateWorkerIds.delete(worker.id);
 
@@ -267,6 +275,7 @@ function spawnWorker(slotId?: number): WorkerState {
     pid: worker.process.pid ?? 0,
     ready: false,
     stale: false,
+    stopping: false,
     startedAt: Date.now(),
   };
 
@@ -289,6 +298,7 @@ function spawnWorker(slotId?: number): WorkerState {
 }
 
 async function stopWorker(state: WorkerState): Promise<void> {
+  state.stopping = true;
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       log(`Worker ${state.id} kill timeout, forcing...`);
@@ -516,6 +526,7 @@ async function restartWorker(slotId: number): Promise<void> {
   } catch {
     // Replacement failed — kill it, keep old worker
     log(`Memory restart of worker ${slotId} failed, keeping old worker`);
+    newState.stopping = true;
     try {
       newState.worker.kill('SIGKILL');
     } catch {
@@ -701,7 +712,7 @@ process.on('message', async (message: unknown) => {
       break;
     case 'shutdown':
       if (msg.persistCache) {
-        await cachePrimary.shutdown().catch((err) => {
+        await cachePrimary.shutdown(CACHE_FLUSH_TIMEOUT).catch((err) => {
           log(`Cache persist failed: ${err instanceof Error ? err.message : String(err)}`);
         });
       } else {

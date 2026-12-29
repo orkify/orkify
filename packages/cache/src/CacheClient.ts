@@ -87,13 +87,15 @@ export class CacheClient {
     // since the 'exit' event doesn't support async operations.
     if (!this.clusterMode && fileBacked) {
       const fileStore = this.store as CacheFileStore;
+      let flushed = false;
 
       // IPC flush for graceful shutdown (works cross-platform including Windows
       // where SIGTERM doesn't trigger exit handlers)
       process.on('message', (msg: unknown) => {
-        const m = msg as { __orkify?: boolean; type?: string };
+        const m = msg as { __orkify?: boolean; timeoutMs?: number; type?: string };
         if (m?.__orkify && m.type === 'cache:flush') {
-          fileStore.flushSync();
+          fileStore.flushSync(m.timeoutMs);
+          flushed = true; // process.exit() below also runs the exit handler
           try {
             process.send?.({ __orkify: true, type: 'cache:flushed' });
           } catch {
@@ -104,7 +106,9 @@ export class CacheClient {
       });
 
       // Fallback: also flush on exit event (works on Unix via SIGTERM → exit)
-      process.on('exit', () => fileStore.flushSync());
+      process.on('exit', () => {
+        if (!flushed) fileStore.flushSync();
+      });
     }
 
     if (this.clusterMode) {
@@ -118,12 +122,13 @@ export class CacheClient {
         }
       }
 
-      // Notify the cluster primary about file-backed config so it can upgrade its store
-      if (process.send && fileBacked) {
+      // Notify the cluster primary about file-backed config so it can upgrade its store,
+      // and about a custom counter cap, which the primary enforces.
+      if (fileBacked || config?.maxCounters !== undefined) {
         this.trySend({
           __orkify: true,
           type: 'cache:configure',
-          config: { ...config, fileBacked: true },
+          config: { ...config, fileBacked },
         });
       }
     }
@@ -364,7 +369,7 @@ export class CacheClient {
         // Apply value locally so this worker stays in sync with the primary
         // (broadcast goes to all workers, including non-originators).
         if (message.value !== undefined) {
-          this.store.applySet(message.key, message.value, message.expiresAt, message.tags);
+          this.store.applyIncr(message.key, message.value, message.expiresAt, message.tags);
         }
         // Resolve/reject the originating worker's pending promise. Match on
         // (pid, requestId) — workers each have their own counter, so a bare

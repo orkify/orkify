@@ -8,9 +8,16 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ORKIFY_HOME } from './setup.js';
-import { orkify, orkifyWithEnv, waitForProcessOnline } from './test-utils.js';
+import {
+  httpGet,
+  orkify,
+  orkifyWithEnv,
+  waitForClusterReady,
+  waitForProcessOnline,
+} from './test-utils.js';
 
 /**
  * Tests that `orkify kill` blocks until the daemon process is fully dead.
@@ -110,4 +117,65 @@ describe('kill waits for daemon exit', () => {
     expect(existsSync(pidFile)).toBe(false);
     expect(() => process.kill(daemonPid, 0)).toThrow();
   }, 30000);
+});
+
+describe('kill with a large file-backed cache', () => {
+  const APP_NAME = 'test-kill-cache';
+  const PORT = 4352;
+  const ENTRIES = 12_000;
+  let tempDir: string;
+
+  beforeAll(() => {
+    tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'orkify-kill-cache-')));
+    const cacheModule = join(process.cwd(), 'packages', 'cache', 'dist', 'index.js');
+    writeFileSync(
+      join(tempDir, 'app.mjs'),
+      `import { createServer } from 'node:http';
+      import { cache } from '${pathToFileURL(cacheModule).href}';
+
+      cache.configure({ maxEntries: ${ENTRIES * 2} });
+      const server = createServer(async (req, res) => {
+        const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+        let body = 'ok';
+        if (pathname === '/fill') {
+          for (let i = 0; i < ${ENTRIES}; i++) cache.set('key-' + i, 'value-' + i);
+          // Sent after the sets, so the primary has them all when it answers
+          await cache.incr('fills', 1, { timeoutMs: 25_000, maxAttempts: 1 });
+        } else if (pathname === '/get') {
+          body = String(await cache.getAsync(searchParams.get('key')));
+        }
+        res.end(body);
+      });
+      server.listen(${PORT});
+      process.on('SIGTERM', () => server.close(() => process.exit(0)));`
+    );
+    orkify('kill');
+  });
+
+  afterAll(() => {
+    orkify(`delete ${APP_NAME}`);
+    orkify('kill');
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('stops the daemon and keeps the cache', async () => {
+    const start = async () => {
+      orkify(`up ${join(tempDir, 'app.mjs')} -n ${APP_NAME} -w 2`);
+      await waitForClusterReady(2, PORT, 90_000);
+    };
+    const read = async (key: string) =>
+      (await httpGet(`http://localhost:${PORT}/get?key=${key}`)).body;
+
+    await start();
+    expect((await httpGet(`http://localhost:${PORT}/fill`)).status).toBe(200);
+    const daemonPid = parseInt(readFileSync(join(ORKIFY_HOME, 'daemon.pid'), 'utf-8').trim(), 10);
+
+    expect(orkify('kill', 60_000)).toContain('daemon killed');
+    expect(() => process.kill(daemonPid, 0)).toThrow();
+
+    await start();
+    expect(await read('key-0')).toBe('value-0');
+    expect(await read(`key-${ENTRIES - 1}`)).toBe(`value-${ENTRIES - 1}`);
+    expect(await read('fills')).toBe('1');
+  }, 240_000);
 });

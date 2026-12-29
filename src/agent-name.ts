@@ -1,9 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { AGENT_NAME_FILE, ORKIFY_HOME } from './constants.js';
+import { AGENT_NAME_FILE, ORKIFY_HOME, TELEMETRY_MAX_AGENT_NAME_LENGTH } from './constants.js';
+import { truncate } from './truncate.js';
 
 let cached: string | undefined;
+
+/** Shorten here, not at the telemetry call site, so every API call uses the same name. */
+function limitLength(name: string): string {
+  if (name.length <= TELEMETRY_MAX_AGENT_NAME_LENGTH) return name;
+  console.warn(
+    `Agent name is longer than ${TELEMETRY_MAX_AGENT_NAME_LENGTH} characters — using a shortened name.`
+  );
+  return truncate(name, TELEMETRY_MAX_AGENT_NAME_LENGTH);
+}
 
 export function getAgentName(): string {
   if (cached) return cached;
@@ -11,7 +21,7 @@ export function getAgentName(): string {
   // 1. Env var override (containers)
   const envName = process.env.ORKIFY_AGENT_NAME;
   if (envName) {
-    cached = envName;
+    cached = limitLength(envName);
     return cached;
   }
 
@@ -19,7 +29,7 @@ export function getAgentName(): string {
   try {
     const name = readFileSync(AGENT_NAME_FILE, 'utf8').trim();
     if (name) {
-      cached = name;
+      cached = limitLength(name);
       return cached;
     }
   } catch {

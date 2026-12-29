@@ -99,7 +99,7 @@ export class CachePrimary {
         break;
       }
       case 'cache:configure': {
-        this.applyConfig(msg.config);
+        this.applyConfig(msg.config, allWorkers);
         break;
       }
       case 'cache:incr': {
@@ -179,17 +179,23 @@ export class CachePrimary {
    * Upgrade from CacheStore to CacheFileStore when a worker reports fileBacked config.
    * Migrates existing in-memory entries and loads the disk index from any previous session.
    */
-  private applyConfig(config: CacheConfig): void {
+  private applyConfig(config: CacheConfig, allWorkers: Map<number, WorkerState>): void {
+    if (config.maxCounters !== undefined) this.store.setMaxCounters(config.maxCounters);
     if (!config.fileBacked || this.fileBacked) return;
 
     const snapshot = this.store.serialize();
     const newStore = new CacheFileStore(this.processName, config);
     this.store.destroy();
     this.store = newStore;
+    const hasRestoredCounters = newStore.stats().size > 0;
 
     // Migrate existing in-memory entries (from CachePersistence restore or earlier sets)
     for (const [key, entry] of snapshot.entries) {
-      this.store.set(key, entry.value, entry.expiresAt, entry.tags);
+      if (entry.counter) {
+        this.store.applyIncr(key, entry.value as number, entry.expiresAt, entry.tags);
+      } else {
+        this.store.set(key, entry.value, entry.expiresAt, entry.tags);
+      }
     }
     for (const [tag, ts] of snapshot.tagTimestamps) {
       this.store.applyTagTimestamp(tag, ts);
@@ -198,6 +204,14 @@ export class CachePrimary {
 
     // Load disk index from previous file-backed sessions (async, entries promoted lazily)
     void (this.store as CacheFileStore).loadIndex();
+
+    // Workers spawned before this point got their snapshot without the counters
+    // that the new store just restored from disk.
+    if (hasRestoredCounters) {
+      for (const [, state] of allWorkers) {
+        if (state.worker.isConnected()) this.sendSnapshot(state.worker);
+      }
+    }
   }
 
   sendSnapshot(worker: Worker): void {
@@ -211,9 +225,10 @@ export class CachePrimary {
     });
   }
 
-  async persist(): Promise<void> {
+  /** `timeoutMs` limits how long writing a file-backed cache may take. */
+  async persist(timeoutMs?: number): Promise<void> {
     if (this.fileBacked) {
-      await (this.store as CacheFileStore).flush();
+      await (this.store as CacheFileStore).flush(timeoutMs);
       // Clear CachePersistence so stale snapshot data isn't loaded on next restart
       await this.persistence.clear();
     } else {
@@ -238,8 +253,8 @@ export class CachePrimary {
     this.store.destroy();
   }
 
-  async shutdown(): Promise<void> {
-    await this.persist();
+  async shutdown(timeoutMs?: number): Promise<void> {
+    await this.persist(timeoutMs);
     this.store.destroy();
   }
 }

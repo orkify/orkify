@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { CacheConfig, CacheEntry, CacheSnapshot, CacheStats, ICacheStore } from './types.js';
-import { CACHE_CLEANUP_INTERVAL } from './constants.js';
+import type {
+  CacheConfig,
+  CacheEntry,
+  CacheSnapshot,
+  CacheStats,
+  ICacheStore,
+  SerializedCacheEntry,
+} from './types.js';
+import { CACHE_CLEANUP_INTERVAL, CACHE_FLUSH_TIMEOUT } from './constants.js';
 import { CacheStore } from './CacheStore.js';
-import { deserialize, serialize, type Serialized, serializedByteLength } from './serialize.js';
+import { deserialize, serialize, type Serialized } from './serialize.js';
 
 /** Metadata stored in the disk index (no values — those are in individual files) */
 interface DiskMeta {
@@ -30,8 +37,20 @@ interface DiskIndex {
   tagTimestamps: Array<[string, number]>;
 }
 
+/** Entry files written at the same time during a flush */
+const FLUSH_CONCURRENCY = 32;
+
+/**
+ * CacheStore with a disk layer for evicted entries.
+ *
+ * Counters never take part in the spill/promote cycle, because incr() is
+ * synchronous. They stay in memory and are only written on shutdown, to one
+ * file that the next start reads (synchronously, before the first incr) and removes.
+ */
 export class CacheFileStore implements ICacheStore {
   private cacheDir: string;
+  private countersPath: string;
+  private destroyed = false;
   private diskIndex = new Map<string, DiskMeta>();
   private diskSweepTimer: ReturnType<typeof setInterval> | undefined;
   private diskTagIndex = new Map<string, Set<string>>(); // tag → disk keys
@@ -39,6 +58,7 @@ export class CacheFileStore implements ICacheStore {
   private indexPath: string;
   private indexDirty = false;
   private loadIndexPromise: Promise<void> | undefined;
+  private pendingSpills = new Set<Promise<void>>();
   private persistPromise: Promise<void> | undefined;
   private readOnly: boolean;
   private store: CacheStore;
@@ -54,6 +74,7 @@ export class CacheFileStore implements ICacheStore {
     );
     this.entriesDir = join(this.cacheDir, 'entries');
     this.indexPath = join(this.cacheDir, 'index.json');
+    this.countersPath = join(this.cacheDir, 'counters.json');
 
     this.store = new CacheStore(
       config,
@@ -62,7 +83,8 @@ export class CacheFileStore implements ICacheStore {
         : (key, entry, reason) => {
             if (reason === 'lru') {
               // Spill evicted entry to disk (fire-and-forget)
-              void this.writeToDisk(key, entry);
+              const spill = this.spill(key, entry).finally(() => this.pendingSpills.delete(spill));
+              this.pendingSpills.add(spill);
             } else if (reason === 'expired') {
               // Clean expired entry from disk
               void this.deleteFromDisk(key);
@@ -74,6 +96,8 @@ export class CacheFileStore implements ICacheStore {
       // Periodic disk sweep for expired entries
       this.diskSweepTimer = setInterval(() => void this.sweepDisk(), CACHE_CLEANUP_INTERVAL);
       this.diskSweepTimer.unref();
+
+      this.restoreCounters();
 
       // Load disk index from any previous session (entries promoted lazily via getAsync).
       // Store the promise so getAsync can await it before checking the index.
@@ -112,6 +136,9 @@ export class CacheFileStore implements ICacheStore {
     try {
       const content = await readFile(filePath, 'utf-8');
       const disk: DiskEntry = JSON.parse(content);
+
+      // Written while the file was being read — memory is newer than disk
+      if (this.store.has(key)) return this.store.get<T>(key);
 
       // Check TTL expiration
       if (disk.expiresAt !== undefined && disk.expiresAt < Date.now()) {
@@ -178,14 +205,23 @@ export class CacheFileStore implements ICacheStore {
   }
 
   incr(key: string, delta: number = 1, expiresAtIfNew?: number): number {
-    // Counters that have spilled to disk cannot be read synchronously — drop the
-    // stale on-disk copy and start fresh in memory. Hot counters (rate limits,
-    // queue depths) stay in memory by virtue of constant access, so this only
-    // affects long-cold counters, which are not the use case incr is built for.
-    if (this.diskIndex.has(key) && !this.store.has(key)) {
+    // Counters are never on disk, but an evicted set() entry with the same key can
+    // be. It cannot be read synchronously, so drop it and count from memory.
+    if (this.diskIndex.has(key)) {
       void this.deleteFromDisk(key);
     }
     return this.store.incr(key, delta, expiresAtIfNew);
+  }
+
+  applyIncr(key: string, value: number, expiresAt?: number, tags?: string[]): void {
+    if (this.diskIndex.has(key)) {
+      void this.deleteFromDisk(key);
+    }
+    this.store.applyIncr(key, value, expiresAt, tags);
+  }
+
+  setMaxCounters(max: number): void {
+    this.store.setMaxCounters(max);
   }
 
   clear(): void {
@@ -294,6 +330,7 @@ export class CacheFileStore implements ICacheStore {
       clearInterval(this.diskSweepTimer);
       this.diskSweepTimer = undefined;
     }
+    this.destroyed = true;
     this.store.destroy();
     this.diskIndex.clear();
     this.diskTagIndex.clear();
@@ -302,68 +339,75 @@ export class CacheFileStore implements ICacheStore {
 
   // --- File-backed specific methods ---
 
-  /** Flush all in-memory entries to disk (called on graceful shutdown). No-op in readOnly mode. */
-  async flush(): Promise<void> {
+  /**
+   * Write all in-memory entries to disk (called on graceful shutdown). Counters go
+   * first, then the newest entries, then the index, once. Entries that do not make
+   * it within `timeoutMs` are given up. No-op in readOnly mode.
+   */
+  async flush(timeoutMs = CACHE_FLUSH_TIMEOUT): Promise<void> {
     if (this.readOnly) return;
-    const snapshot = this.store.serialize();
-    for (const [key, entry] of snapshot.entries) {
-      const byteSize = serializedByteLength(serialize(entry.value));
-      await this.writeToDisk(key, {
-        byteSize,
-        value: entry.value,
-        expiresAt: entry.expiresAt,
-        lastAccessedAt: Date.now(),
-        tags: entry.tags,
-      });
+    const deadline = Date.now() + timeoutMs;
+    const { entries, counters } = this.splitCounters();
+    this.saveCounters(counters);
+
+    if (entries.length > 0) {
+      mkdirSync(this.entriesDir, { recursive: true });
+      const queue = entries.reverse().values();
+      let saved = 0;
+      const work = async (): Promise<void> => {
+        while (Date.now() < deadline) {
+          const next = queue.next();
+          if (next.done) return;
+          const { filePath, content, meta } = this.toDisk(...next.value);
+          try {
+            await writeFile(filePath, content, 'utf-8');
+            this.addDiskMeta(next.value[0], meta);
+            saved++;
+          } catch {
+            // Disk write failed — the entry is reported as not saved
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: FLUSH_CONCURRENCY }, work));
+      this.warnUnsaved(entries.length - saved, entries.length);
     }
-    // Force a final index write — fire-and-forget calls from writeToDisk may have
-    // already persisted a partial index and cleared the dirty flag
+
+    // Entries evicted just before the flush belong in the index as well
+    if (this.pendingSpills.size > 0) {
+      const timeLimit = new Promise((resolve) => {
+        setTimeout(resolve, Math.max(0, deadline - Date.now())).unref();
+      });
+      await Promise.race([Promise.all(this.pendingSpills), timeLimit]);
+    }
     this.indexDirty = true;
     await this.persistIndex();
   }
 
-  /** Synchronous flush for use in process 'exit' handlers where async I/O is unavailable. */
-  flushSync(): void {
+  /** Like flush(), for places where async I/O is unavailable (process 'exit' handlers). */
+  flushSync(timeoutMs = CACHE_FLUSH_TIMEOUT): void {
     if (this.readOnly) return;
-    const snapshot = this.store.serialize();
-    if (snapshot.entries.length === 0) return;
+    const deadline = Date.now() + timeoutMs;
+    const { entries, counters } = this.splitCounters();
+    this.saveCounters(counters);
+    if (entries.length === 0) return;
 
     mkdirSync(this.entriesDir, { recursive: true });
 
-    for (const [key, entry] of snapshot.entries) {
-      const fileName = createHash('sha256').update(key).digest('hex') + '.json';
-      const filePath = join(this.entriesDir, fileName);
-      const now = Date.now();
-      const disk: DiskEntry = {
-        key,
-        value: serialize(entry.value),
-        expiresAt: entry.expiresAt,
-        tags: entry.tags,
-        timestamp: now,
-      };
-      writeFileSync(filePath, JSON.stringify(disk), 'utf-8');
-
-      const meta: DiskMeta = { file: fileName, expiresAt: entry.expiresAt, timestamp: now };
-      if (entry.tags && entry.tags.length > 0) meta.tags = entry.tags;
-      this.diskIndex.set(key, meta);
-      if (entry.tags) {
-        for (const tag of entry.tags) {
-          let keys = this.diskTagIndex.get(tag);
-          if (!keys) {
-            keys = new Set();
-            this.diskTagIndex.set(tag, keys);
-          }
-          keys.add(key);
-        }
+    let saved = 0;
+    for (const [key, entry] of entries.reverse()) {
+      if (Date.now() >= deadline) break;
+      const { filePath, content, meta } = this.toDisk(key, entry);
+      try {
+        writeFileSync(filePath, content, 'utf-8');
+        this.addDiskMeta(key, meta);
+        saved++;
+      } catch {
+        // Disk write failed — the entry is reported as not saved
       }
     }
+    this.warnUnsaved(entries.length - saved, entries.length);
 
-    mkdirSync(this.cacheDir, { recursive: true });
-    const data: DiskIndex = {
-      entries: Object.fromEntries(this.diskIndex),
-      tagTimestamps: [...this.tagTimestamps],
-    };
-    writeFileSync(this.indexPath, JSON.stringify(data), 'utf-8');
+    writeFileSync(this.indexPath, this.serializeIndex(), 'utf-8');
   }
 
   /** Load disk index on startup (values are loaded lazily on access). No-op in readOnly mode. */
@@ -384,17 +428,7 @@ export class CacheFileStore implements ICacheStore {
         if (meta.expiresAt !== undefined && meta.expiresAt < now) continue;
         // Ensure timestamp exists (older indexes may lack it)
         if (!meta.timestamp) meta.timestamp = now;
-        this.diskIndex.set(key, meta);
-        if (meta.tags) {
-          for (const tag of meta.tags) {
-            let keys = this.diskTagIndex.get(tag);
-            if (!keys) {
-              keys = new Set();
-              this.diskTagIndex.set(tag, keys);
-            }
-            keys.add(key);
-          }
-        }
+        this.addDiskMeta(key, meta);
       }
 
       // Restore tag timestamps
@@ -413,50 +447,98 @@ export class CacheFileStore implements ICacheStore {
 
   // --- Private helpers ---
 
-  private async writeToDisk(key: string, entry: CacheEntry): Promise<void> {
+  private splitCounters(): Record<'counters' | 'entries', CacheSnapshot['entries']> {
+    const all = this.store.serialize().entries;
+    return {
+      counters: all.filter(([, entry]) => entry.counter),
+      entries: all.filter(([, entry]) => !entry.counter),
+    };
+  }
+
+  /** Synchronous because it also runs in process 'exit' handlers. */
+  private saveCounters(counters: CacheSnapshot['entries']): void {
+    if (counters.length === 0) return;
+    try {
+      mkdirSync(this.cacheDir, { recursive: true });
+      const tmpPath = this.countersPath + '.tmp';
+      writeFileSync(tmpPath, JSON.stringify(counters), 'utf-8');
+      renameSync(tmpPath, this.countersPath);
+    } catch {
+      // Disk write failed — counters start over, the other entries are still flushed
+    }
+  }
+
+  /** Load the counters of the previous session. The file is removed so it can never be read twice. */
+  private restoreCounters(): void {
+    if (!existsSync(this.countersPath)) return;
+    try {
+      const counters = JSON.parse(readFileSync(this.countersPath, 'utf-8')) as Array<
+        [string, SerializedCacheEntry]
+      >;
+      this.store.applySnapshot({ entries: counters, tagTimestamps: [] });
+    } catch {
+      // Corrupted file — start fresh
+    }
+    rmSync(this.countersPath, { force: true });
+  }
+
+  private warnUnsaved(unsaved: number, total: number): void {
+    if (unsaved === 0) return;
+    console.warn(
+      `[orkify:cache] ${unsaved} of ${total} cache entries were not saved to disk ` +
+        `(time limit reached or write failed)`
+    );
+  }
+
+  private toDisk(
+    key: string,
+    entry: SerializedCacheEntry
+  ): { content: string; filePath: string; meta: DiskMeta } {
+    const { expiresAt, tags } = entry;
+    const file = createHash('sha256').update(key).digest('hex') + '.json';
+    const timestamp = Date.now();
+    const disk: DiskEntry = { key, value: serialize(entry.value), expiresAt, tags, timestamp };
+    const meta: DiskMeta = { file, expiresAt, timestamp };
+    if (tags && tags.length > 0) meta.tags = tags;
+    return { content: JSON.stringify(disk), filePath: join(this.entriesDir, file), meta };
+  }
+
+  private addDiskMeta(key: string, meta: DiskMeta): void {
+    this.diskIndex.set(key, meta);
+    for (const tag of meta.tags ?? []) {
+      let keys = this.diskTagIndex.get(tag);
+      if (!keys) {
+        keys = new Set();
+        this.diskTagIndex.set(tag, keys);
+      }
+      keys.add(key);
+    }
+  }
+
+  private serializeIndex(): string {
+    const data: DiskIndex = {
+      entries: Object.fromEntries(this.diskIndex),
+      tagTimestamps: [...this.tagTimestamps],
+    };
+    return JSON.stringify(data);
+  }
+
+  /** Move an evicted entry to disk. */
+  private async spill(key: string, entry: CacheEntry): Promise<void> {
     try {
       await mkdir(this.entriesDir, { recursive: true });
-
-      const fileName = createHash('sha256').update(key).digest('hex') + '.json';
-      const filePath = join(this.entriesDir, fileName);
-
-      const now = Date.now();
-      const disk: DiskEntry = {
-        key,
-        value: serialize(entry.value),
-        expiresAt: entry.expiresAt,
-        tags: entry.tags,
-        timestamp: now,
-      };
+      const { filePath, content, meta } = this.toDisk(key, entry);
 
       // Atomic write
       const tmpPath = filePath + '.tmp';
-      await writeFile(tmpPath, JSON.stringify(disk), 'utf-8');
+      await writeFile(tmpPath, content, 'utf-8');
       await rename(tmpPath, filePath);
 
-      // Update disk index
-      const meta: DiskMeta = { file: fileName, expiresAt: entry.expiresAt, timestamp: now };
-      if (entry.tags && entry.tags.length > 0) {
-        meta.tags = entry.tags;
-      }
-      this.diskIndex.set(key, meta);
-
-      // Update disk tag index
-      if (entry.tags) {
-        for (const tag of entry.tags) {
-          let keys = this.diskTagIndex.get(tag);
-          if (!keys) {
-            keys = new Set();
-            this.diskTagIndex.set(tag, keys);
-          }
-          keys.add(key);
-        }
-      }
-
+      this.addDiskMeta(key, meta);
       this.indexDirty = true;
       void this.persistIndex();
     } catch {
-      // Disk write failed — entry stays in-memory only
+      // Disk write failed — the evicted entry is lost
     }
   }
 
@@ -509,35 +591,31 @@ export class CacheFileStore implements ICacheStore {
     }
   }
 
-  private async persistIndex(): Promise<void> {
-    if (this.readOnly || !this.indexDirty) return;
-    this.indexDirty = false;
+  /**
+   * Write the index if it changed. Only one write runs at a time: changes made
+   * meanwhile, however many, are covered by a single further write.
+   */
+  private persistIndex(): Promise<void> {
+    if (this.readOnly || (!this.indexDirty && !this.persistPromise)) return Promise.resolve();
+    this.persistPromise ??= this.writeIndex();
+    return this.persistPromise;
+  }
 
-    const doWrite = async (): Promise<void> => {
-      try {
-        await mkdir(this.cacheDir, { recursive: true });
-
-        const data: DiskIndex = {
-          entries: Object.fromEntries(this.diskIndex),
-          tagTimestamps: [...this.tagTimestamps],
-        };
-
+  private async writeIndex(): Promise<void> {
+    try {
+      await mkdir(this.cacheDir, { recursive: true });
+      // A destroyed store has an empty index, which must not replace the saved one
+      while (this.indexDirty && !this.destroyed) {
+        this.indexDirty = false;
         const tmpPath = this.indexPath + '.tmp';
-        await writeFile(tmpPath, JSON.stringify(data), 'utf-8');
+        await writeFile(tmpPath, this.serializeIndex(), 'utf-8');
         await rename(tmpPath, this.indexPath);
-      } catch {
-        // Index write failed — will retry on next change
-        this.indexDirty = true;
       }
-    };
-
-    // Chain onto any in-flight write so they don't overlap
-    this.persistPromise = (this.persistPromise ?? Promise.resolve()).then(doWrite);
-    await this.persistPromise;
-
-    // If new changes arrived during the write, persist again
-    if (this.indexDirty) {
-      void this.persistIndex();
+    } catch {
+      // Index write failed — will retry on next change
+      this.indexDirty = true;
+    } finally {
+      this.persistPromise = undefined;
     }
   }
 }

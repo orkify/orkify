@@ -9,6 +9,7 @@ import type {
 } from './types.js';
 import {
   CACHE_CLEANUP_INTERVAL,
+  CACHE_DEFAULT_MAX_COUNTERS,
   CACHE_DEFAULT_MAX_ENTRIES,
   CACHE_DEFAULT_MAX_MEMORY_SIZE,
 } from './constants.js';
@@ -16,12 +17,28 @@ import { serialize, serializedByteLength } from './serialize.js';
 
 export type OnEvictCallback = (key: string, entry: CacheEntry, reason: EvictReason) => void;
 
+/**
+ * In-memory store with two separate maps:
+ *
+ * - `entries`: everything written by set(). LRU, bounded by maxEntries and maxMemorySize.
+ * - `counters`: everything written by incr(). Bounded by maxCounters only, so
+ *   set() traffic can never evict a counter before its TTL.
+ *
+ * A key lives in at most one of them, decided by the last write: set() on a
+ * counter turns it into a normal entry, incr() on a normal integer entry turns
+ * it into a counter (keeping its value, TTL and tags).
+ */
 export class CacheStore implements ICacheStore {
+  private counters = new Map<string, CacheEntry>(); // insertion order = oldest counter first
   private entries = new Map<string, CacheEntry>();
+  private entryBytes = 0; // bytes in `entries` only — what maxMemorySize applies to
   private hits = 0;
+  private maxCounters: number;
   private maxEntries: number;
   private maxMemorySize: number;
   private misses = 0;
+  /** No counter expires before this, so a full scan for expired ones can be skipped until then. */
+  private nextCounterExpiry = Infinity;
   private onEvict: OnEvictCallback | undefined;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private tagIndex = new Map<string, Set<string>>(); // tag → keys
@@ -29,6 +46,7 @@ export class CacheStore implements ICacheStore {
   totalBytes = 0;
 
   constructor(config?: CacheConfig, onEvict?: OnEvictCallback) {
+    this.maxCounters = config?.maxCounters ?? CACHE_DEFAULT_MAX_COUNTERS;
     this.maxEntries = config?.maxEntries ?? CACHE_DEFAULT_MAX_ENTRIES;
     this.maxMemorySize = config?.maxMemorySize ?? CACHE_DEFAULT_MAX_MEMORY_SIZE;
     this.onEvict = onEvict;
@@ -38,7 +56,7 @@ export class CacheStore implements ICacheStore {
   }
 
   get<T>(key: string): T | undefined {
-    const entry = this.entries.get(key);
+    const entry = this.find(key);
     if (!entry) {
       this.misses++;
       return undefined;
@@ -61,15 +79,11 @@ export class CacheStore implements ICacheStore {
     precomputedByteSize?: number
   ): void {
     const byteSize = precomputedByteSize ?? serializedByteLength(serialize(value));
-    const existing = this.entries.get(key);
-    if (existing) {
-      // Remove old tag associations and byte count before overwriting
-      this.removeFromTagIndex(key, existing.tags);
-      this.totalBytes -= existing.byteSize;
-    }
+    // Remove what is being overwritten (an entry or a counter) before making room
+    this.delete(key);
 
-    // Evict until we're under both limits (entry count for new keys, byte limit always)
-    while (this.overLimit(existing ? 0 : 1, byteSize)) {
+    // Evict until we're under both limits
+    while (this.overLimit(1, byteSize)) {
       if (!this.evictLru()) break; // nothing left to evict
     }
 
@@ -80,6 +94,7 @@ export class CacheStore implements ICacheStore {
       lastAccessedAt: Date.now(),
       tags,
     });
+    this.entryBytes += byteSize;
     this.totalBytes += byteSize;
     if (tags) {
       this.addToTagIndex(key, tags);
@@ -87,11 +102,9 @@ export class CacheStore implements ICacheStore {
   }
 
   delete(key: string): boolean {
-    const entry = this.entries.get(key);
+    const entry = this.find(key);
     if (!entry) return false;
-    this.removeFromTagIndex(key, entry.tags);
-    this.totalBytes -= entry.byteSize;
-    this.entries.delete(key);
+    this.removeEntry(key, entry);
     return true;
   }
 
@@ -100,13 +113,13 @@ export class CacheStore implements ICacheStore {
       throw new Error(`cache.incr: delta must be a finite integer, got ${delta}`);
     }
 
-    const entry = this.entries.get(key);
+    const entry = this.find(key);
     const isExpired = entry?.expiresAt !== undefined && entry.expiresAt < Date.now();
 
-    // Missing or expired → fresh entry with delta as the value
+    // Missing or expired → fresh counter with delta as the value
     if (!entry || isExpired) {
       if (entry) this.removeEntry(key, entry);
-      this.set(key, delta, expiresAtIfNew, undefined);
+      this.applyIncr(key, delta, expiresAtIfNew);
       return delta;
     }
 
@@ -123,31 +136,45 @@ export class CacheStore implements ICacheStore {
     }
 
     const newValue = entry.value + delta;
-    const newByteSize = serializedByteLength(serialize(newValue));
-
-    // Mutate in place — preserves tags and expiresAt
-    this.totalBytes += newByteSize - entry.byteSize;
-    entry.byteSize = newByteSize;
-    entry.value = newValue;
-    entry.lastAccessedAt = Date.now();
-
-    // Rare: integer grew enough to push us over a byte limit. Evict cold entries.
-    while (this.totalBytes > this.maxMemorySize) {
-      if (!this.evictLru()) break;
-    }
-
+    this.applyIncr(key, newValue, entry.expiresAt, entry.tags);
     return newValue;
   }
 
+  /** Store the result of an increment (also used for IPC and restores — no broadcast triggered) */
+  applyIncr(key: string, value: number, expiresAt?: number, tags?: string[]): void {
+    const existing = this.counters.get(key);
+    if (existing && existing.expiresAt === expiresAt) {
+      // Same counter: overwritten in place below, so it keeps its age
+      this.removeFromTagIndex(key, existing.tags);
+      this.totalBytes -= existing.byteSize;
+    } else {
+      this.delete(key);
+      this.makeRoomForCounter();
+    }
+
+    const byteSize = serializedByteLength(serialize(value));
+    this.counters.set(key, { byteSize, value, expiresAt, lastAccessedAt: Date.now(), tags });
+    this.totalBytes += byteSize;
+    this.nextCounterExpiry = Math.min(this.nextCounterExpiry, expiresAt ?? Infinity);
+    if (tags) this.addToTagIndex(key, tags);
+  }
+
+  /** Change the counter cap. Takes effect on the next new counter. */
+  setMaxCounters(max: number): void {
+    this.maxCounters = max;
+  }
+
   clear(): void {
+    this.counters.clear();
     this.entries.clear();
     this.tagIndex.clear();
     this.tagTimestamps.clear();
+    this.entryBytes = 0;
     this.totalBytes = 0;
   }
 
   has(key: string): boolean {
-    const entry = this.entries.get(key);
+    const entry = this.find(key);
     if (!entry) return false;
     if (entry.expiresAt !== undefined && entry.expiresAt < Date.now()) {
       this.removeEntry(key, entry);
@@ -157,7 +184,7 @@ export class CacheStore implements ICacheStore {
   }
 
   getEntryMeta(key: string): { expiresAt?: number; tags?: string[] } | undefined {
-    const entry = this.entries.get(key);
+    const entry = this.find(key);
     if (!entry) return undefined;
     if (entry.expiresAt !== undefined && entry.expiresAt < Date.now()) return undefined;
     return { expiresAt: entry.expiresAt, tags: entry.tags };
@@ -166,7 +193,7 @@ export class CacheStore implements ICacheStore {
   stats(): CacheStats {
     const total = this.hits + this.misses;
     return {
-      size: this.entries.size,
+      size: this.entries.size + this.counters.size,
       hits: this.hits,
       misses: this.misses,
       hitRate: total === 0 ? 0 : this.hits / total,
@@ -183,17 +210,10 @@ export class CacheStore implements ICacheStore {
 
     const deleted: string[] = [];
     for (const key of keys) {
-      const entry = this.entries.get(key);
-      if (entry) {
-        // Remove this key from all its other tag sets
-        this.removeFromTagIndex(key, entry.tags, tag);
-        this.totalBytes -= entry.byteSize;
-        this.entries.delete(key);
+      if (this.delete(key)) {
         deleted.push(key);
       }
     }
-    // Remove the tag itself from the index
-    this.tagIndex.delete(tag);
     return deleted;
   }
 
@@ -230,15 +250,16 @@ export class CacheStore implements ICacheStore {
 
   /** Apply a full snapshot from primary — replaces all entries and tag timestamps */
   applySnapshot(snapshot: CacheSnapshot): void {
-    this.entries.clear();
-    this.tagIndex.clear();
-    this.tagTimestamps.clear();
-    this.totalBytes = 0;
+    this.clear();
     const now = Date.now();
     for (const [key, serialized] of snapshot.entries) {
       // Skip expired entries
       if (serialized.expiresAt !== undefined && serialized.expiresAt < now) continue;
       const tags = serialized.tags;
+      if (serialized.counter) {
+        this.applyIncr(key, serialized.value as number, serialized.expiresAt, tags);
+        continue;
+      }
       const byteSize = serializedByteLength(serialize(serialized.value));
       this.entries.set(key, {
         byteSize,
@@ -247,6 +268,7 @@ export class CacheStore implements ICacheStore {
         lastAccessedAt: now,
         tags,
       });
+      this.entryBytes += byteSize;
       this.totalBytes += byteSize;
       if (tags) {
         this.addToTagIndex(key, tags);
@@ -257,18 +279,24 @@ export class CacheStore implements ICacheStore {
     }
   }
 
-  /** Export for snapshots and persistence */
+  /**
+   * Export for snapshots and persistence. Counters come last: a client without a
+   * separate counter store evicts the first entries when the snapshot exceeds its limit.
+   */
   serialize(): CacheSnapshot {
     const now = Date.now();
     const entries: Array<[string, SerializedCacheEntry]> = [];
-    for (const [key, entry] of this.entries) {
-      // Skip expired entries
-      if (entry.expiresAt !== undefined && entry.expiresAt < now) continue;
-      const serialized: SerializedCacheEntry = { value: entry.value, expiresAt: entry.expiresAt };
-      if (entry.tags && entry.tags.length > 0) {
-        serialized.tags = entry.tags;
+    for (const map of [this.entries, this.counters]) {
+      for (const [key, entry] of map) {
+        // Skip expired entries
+        if (entry.expiresAt !== undefined && entry.expiresAt < now) continue;
+        const serialized: SerializedCacheEntry = { value: entry.value, expiresAt: entry.expiresAt };
+        if (entry.tags && entry.tags.length > 0) {
+          serialized.tags = entry.tags;
+        }
+        if (map === this.counters) serialized.counter = true;
+        entries.push([key, serialized]);
       }
-      entries.push([key, serialized]);
     }
     return { entries, tagTimestamps: [...this.tagTimestamps] };
   }
@@ -278,10 +306,11 @@ export class CacheStore implements ICacheStore {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
     }
-    this.entries.clear();
-    this.tagIndex.clear();
-    this.tagTimestamps.clear();
-    this.totalBytes = 0;
+    this.clear();
+  }
+
+  private find(key: string): CacheEntry | undefined {
+    return this.entries.get(key) ?? this.counters.get(key);
   }
 
   /** Remove all expired entries */
@@ -293,12 +322,42 @@ export class CacheStore implements ICacheStore {
         this.removeEntry(key, entry);
       }
     }
+    this.removeExpiredCounters();
+  }
+
+  /** Remove expired counters. Cheap to call often: scans only once something can have expired. */
+  private removeExpiredCounters(): void {
+    const now = Date.now();
+    if (now <= this.nextCounterExpiry) return;
+    let next = Infinity;
+    for (const [key, entry] of this.counters) {
+      if (entry.expiresAt === undefined) continue;
+      if (entry.expiresAt < now) {
+        this.removeEntry(key, entry);
+      } else {
+        next = Math.min(next, entry.expiresAt);
+      }
+    }
+    this.nextCounterExpiry = next;
+  }
+
+  /**
+   * At the cap, drop expired counters first, then the oldest ones. Dropped
+   * counters are not spilled to disk: incr() is synchronous and could not read them back.
+   */
+  private makeRoomForCounter(): void {
+    if (this.counters.size < this.maxCounters) return;
+    this.removeExpiredCounters();
+    for (const [key, entry] of this.counters) {
+      if (this.counters.size < this.maxCounters) return;
+      this.removeEntry(key, entry);
+    }
   }
 
   /** Check if adding pendingEntries + pendingBytes would exceed limits */
   private overLimit(pendingEntries: number, pendingBytes: number): boolean {
     if (this.entries.size + pendingEntries > this.maxEntries) return true;
-    if (this.totalBytes + pendingBytes > this.maxMemorySize) return true;
+    if (this.entryBytes + pendingBytes > this.maxMemorySize) return true;
     return false;
   }
 
@@ -316,18 +375,19 @@ export class CacheStore implements ICacheStore {
     const entry = this.entries.get(oldestKey);
     if (entry) {
       this.onEvict?.(oldestKey, entry, 'lru');
-      this.removeFromTagIndex(oldestKey, entry.tags);
-      this.totalBytes -= entry.byteSize;
+      this.removeEntry(oldestKey, entry);
     }
-    this.entries.delete(oldestKey);
     return true;
   }
 
-  /** Remove a key from the entries map and clean up its tag index entries */
+  /** Remove a key from the map it lives in and clean up its tag index entries */
   private removeEntry(key: string, entry: CacheEntry): void {
     this.removeFromTagIndex(key, entry.tags);
     this.totalBytes -= entry.byteSize;
-    this.entries.delete(key);
+    if (!this.counters.delete(key)) {
+      this.entryBytes -= entry.byteSize;
+      this.entries.delete(key);
+    }
   }
 
   /** Add a key to the tag index for each of its tags */
@@ -342,11 +402,10 @@ export class CacheStore implements ICacheStore {
     }
   }
 
-  /** Remove a key from the tag index. Optionally skip a specific tag (already being deleted). */
-  private removeFromTagIndex(key: string, tags?: string[], skipTag?: string): void {
+  /** Remove a key from the tag index */
+  private removeFromTagIndex(key: string, tags?: string[]): void {
     if (!tags) return;
     for (const tag of tags) {
-      if (tag === skipTag) continue;
       const keys = this.tagIndex.get(tag);
       if (keys) {
         keys.delete(key);

@@ -132,6 +132,15 @@ async function allowRequest(apiKey: string, limitPerMinute: number) {
 
 `incr` returns `Promise<number>` in every mode (same signature in standalone, fork, and cluster) so calling code stays uniform. Throws if the existing value isn't an integer, or if `ttlIfNew`/`timeoutMs`/`maxAttempts` are invalid.
 
+### Counters are kept apart from the LRU
+
+Entries created by `incr()` live in their own store, so no amount of `set()` traffic can evict a counter before its TTL. The store has its own cap (`maxCounters`, default 10,000). When a new counter would exceed it, expired counters are dropped first, then the oldest ones. Size it for the number of counters you expect to be alive at the same time (for a rate limiter: clients × windows within the TTL), and give counters a TTL.
+
+- `set()` on a counter replaces it with a normal entry (new value, TTL and tags), which can be evicted again.
+- `incr()` on a normal integer entry turns it into a counter and keeps its value, TTL and tags.
+
+In cluster mode the counters live in the primary, which runs inside the installed `orkify` CLI. The protection therefore needs CLI **and** `@orkify/cache` 1.2.3 or later. Mixed versions keep working, without the protection on the older side.
+
 ### Exactly-once semantics
 
 Each `incr` call carries an idempotency key — auto-generated as a UUID, or passed explicitly via `options.idempotencyKey`. The same key returns the same result (value **or** error) for 60 seconds, regardless of how many times you call `incr`. Auto-generated keys are unique per call, so this only matters when you pass your own.
@@ -163,6 +172,7 @@ import { cache } from '@orkify/cache';
 
 cache.configure({
   maxEntries: 50_000, // default: 10,000
+  maxCounters: 50_000, // default: 10,000 — separate cap for incr() entries
   defaultTtl: 300, // default: no expiry (seconds)
   maxMemorySize: 100 * 1024 * 1024, // default: 64 MB per worker
   maxValueSize: 2 << 20, // default: 1 MB
@@ -173,6 +183,7 @@ cache.configure({
 | Option          | Default                 | Description                                                                    |
 | --------------- | ----------------------- | ------------------------------------------------------------------------------ |
 | `maxEntries`    | `10,000`                | Maximum entries before LRU eviction kicks in                                   |
+| `maxCounters`   | `10,000`                | Maximum `incr()` counters, separate from `maxEntries`                          |
 | `defaultTtl`    | `undefined` (no expiry) | Default TTL in seconds for entries without an explicit `ttl`                   |
 | `fileBacked`    | `true`                  | Persist evicted entries to disk, survive restarts, read via `getAsync()`       |
 | `maxMemorySize` | `67,108,864` (64 MB)    | Memory limit in bytes per worker for LRU eviction                              |
@@ -279,8 +290,9 @@ In standalone/fork mode, the cache persists to `~/.@orkify/cache/<name>/` by def
 The disk layer (on by default) works as follows:
 
 - Entries evicted from memory spill to disk automatically (`~/.@orkify/cache/<name>/entries/`)
-- On shutdown (`orkify kill`), remaining in-memory entries are flushed to disk
-- On startup, only the disk index is loaded — entries promote lazily to memory on access via `getAsync()`
+- On shutdown (`orkify kill`, `orkify daemon-reload`), remaining in-memory entries are flushed to disk, newest first. The flush may take up to 10 seconds; entries that did not make it are dropped, and a log line says how many
+- Counters never spill to disk; they are written to `counters.json` on shutdown and restored on the next start
+- On startup, apart from counters, only the disk index is loaded — entries promote lazily to memory on access via `getAsync()`
 - Disk entries have their own TTL and tag expiration checks — stale entries are cleaned up on read and by periodic sweeps
 
 In **cluster mode**, the primary process owns the disk layer (reads and writes). Workers can read directly from disk files for fast cold reads without IPC. Writes still go through IPC to the primary.
@@ -291,6 +303,7 @@ In **fork/standalone mode**, the single process owns the disk layer directly. On
 
 - **Entry-count LRU**: When `maxEntries` is reached, the least recently accessed entry is evicted on the next write
 - **Byte-based LRU**: Evicts by total memory usage (default 64 MB per worker) in addition to entry count
+- **Counters**: `incr()` entries are exempt from both LRU limits and have their own cap (`maxCounters`): expired first, then oldest
 - **TTL expiry**: Expired entries are cleaned up lazily on read and by a background sweep every 60 seconds
 - **Disk persistence**: Evicted entries persist on disk (by default) and are promoted back to memory on access via `getAsync()`
 - **Value size limit**: `set()` rejects values exceeding `maxValueSize` (default 1 MB) with a descriptive error

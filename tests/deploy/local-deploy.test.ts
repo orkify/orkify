@@ -1132,53 +1132,60 @@ describe('DeployExecutor — monitorCrashWindow', () => {
     rmSync(tarPath);
   }, 10000);
 
-  it('deploy reports failure when crash occurs during monitor window', async () => {
-    const projectDir = join(tempDir, 'project');
-    mkdirSync(projectDir, { recursive: true });
-    writeFileSync(join(projectDir, 'package.json'), JSON.stringify({ name: 'test' }));
-    writeFileSync(join(projectDir, 'index.js'), 'console.log("hi");');
-    writeFileSync(join(projectDir, ORKIFY_CONFIG_FILE), ORKIFY_YML_MINIMAL);
-    const tarPath = await createTarball(projectDir);
+  it.each([
+    ['fails', { code: 1, signal: null }],
+    ['is killed', { code: null, signal: 'SIGKILL' }],
+  ])(
+    'deploy reports failure when a worker %s during monitor window',
+    async (_how, exit) => {
+      const projectDir = join(tempDir, 'project');
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, 'package.json'), JSON.stringify({ name: 'test' }));
+      writeFileSync(join(projectDir, 'index.js'), 'console.log("hi");');
+      writeFileSync(join(projectDir, ORKIFY_CONFIG_FILE), ORKIFY_YML_MINIMAL);
+      const tarPath = await createTarball(projectDir);
 
-    const orchestrator = createMockOrchestrator();
-    const telemetry = createStubTelemetry();
-    const logSpy = vi.spyOn(console, 'log');
+      const orchestrator = createMockOrchestrator();
+      const telemetry = createStubTelemetry();
+      const logSpy = vi.spyOn(console, 'log');
 
-    const deploysDir = join(tempDir, 'deploys');
-    const cmd = makeCmd({ deployConfig: { install: 'echo ok', crashWindow: 5 } });
-    const options: DeployOptions = {
-      localTarball: tarPath,
-      secrets: {},
-      skipInstall: true,
-      skipTelemetry: true,
-      skipMonitor: false,
-      deploysDir,
-    };
+      const deploysDir = join(tempDir, 'deploys');
+      const cmd = makeCmd({ deployConfig: { install: 'echo ok', crashWindow: 5 } });
+      const options: DeployOptions = {
+        localTarball: tarPath,
+        secrets: {},
+        skipInstall: true,
+        skipTelemetry: true,
+        skipMonitor: false,
+        deploysDir,
+      };
 
-    const executor = new DeployExecutor(
-      { apiKey: '', apiHost: '' },
-      orchestrator as never,
-      telemetry as never,
-      cmd,
-      options
-    );
+      const executor = new DeployExecutor(
+        { apiKey: '', apiHost: '' },
+        orchestrator as never,
+        telemetry as never,
+        cmd,
+        options
+      );
 
-    // Simulate a worker crash 200ms after deploy starts monitoring
-    const executePromise = executor.execute();
-    setTimeout(() => {
-      orchestrator.emit('worker:exit', { code: 1 });
-    }, 200);
+      // Simulate a worker crash 200ms after deploy starts monitoring
+      const executePromise = executor.execute();
+      setTimeout(() => {
+        orchestrator.emit('worker:exit', exit);
+      }, 200);
 
-    await executePromise;
+      await executePromise;
 
-    const logCalls = logSpy.mock.calls.map((args) => args.join(' '));
-    expect(logCalls.some((msg) => msg.includes('failed') || msg.includes('rolled_back'))).toBe(
-      true
-    );
+      const logCalls = logSpy.mock.calls.map((args) => args.join(' '));
+      expect(logCalls.some((msg) => msg.includes('failed') || msg.includes('rolled_back'))).toBe(
+        true
+      );
 
-    logSpy.mockRestore();
-    rmSync(tarPath);
-  }, 10000);
+      logSpy.mockRestore();
+      rmSync(tarPath);
+    },
+    10000
+  );
 });
 
 describe('DeployExecutor — cleanupOldReleases', () => {
