@@ -18,7 +18,7 @@ describe('documented widget snippet', () => {
   });
 
   it.each(['README.md', 'packages/chat/README.md'])('%s only embeds that file', (path) => {
-    const tags = [...read(path).matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag);
+    const tags = [...read(path).matchAll(/<script\b[^>]*>/gi)].map(([tag]) => tag);
     if (path.includes('chat')) expect(tags.length).toBeGreaterThan(2);
     for (const tag of tags) {
       if (!/src="https:/.test(tag)) continue; // hosted by the website itself

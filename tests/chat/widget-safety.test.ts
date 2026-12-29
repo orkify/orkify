@@ -215,7 +215,7 @@ describe('attachments, avatars and GIFs with a hostile URL', () => {
       },
       storage: { 'orkify_chat_wk_x_a@b.c_thread': 'thread-1' },
       fetch: (url) =>
-        url.startsWith('https://api.klipy.com')
+        new URL(url).origin === 'https://api.klipy.com'
           ? Response.json({
               data: {
                 data: [...HOSTILE.flatMap((u) => [gif(u, SAFE), gif(SAFE, u)]), gif(SAFE, SAFE)],

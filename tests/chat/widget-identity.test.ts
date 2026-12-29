@@ -54,7 +54,7 @@ describe('visitor hash', () => {
     const widget = await openWidget({
       attributes: { ...PRESET, 'data-klipy-key': 'k' },
       fetch: (url) =>
-        url.startsWith('https://api.klipy.com')
+        new URL(url).origin === 'https://api.klipy.com'
           ? Response.json({ data: { data: [{ id: 1, file: { hd: { gif }, sm: { gif } } }] } })
           : undefined,
     });
