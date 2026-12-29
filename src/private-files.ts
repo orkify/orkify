@@ -17,6 +17,12 @@ export function mkdirPrivate(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
 }
 
+/** Create the directory if it is missing, and close one that is open to others (created by an older version). */
+export function ensurePrivateDir(dir: string): void {
+  mkdirPrivate(dir);
+  if (process.platform !== 'win32') makePrivate(dir, statSync(dir).mode);
+}
+
 /** Run `create` so that what it creates is private, for APIs that take no mode. */
 export function withPrivateUmask<T>(create: () => T): T {
   if (process.platform === 'win32') return create();

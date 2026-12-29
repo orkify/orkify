@@ -27,6 +27,7 @@ import { childEnv } from '../child-env.js';
 import { DEPLOY_CRASH_WINDOW_DEFAULT, ORKIFY_DEPLOYS_DIR } from '../constants.js';
 import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { detectFramework } from '../detect/framework.js';
+import { ensurePrivateDir } from '../private-files.js';
 import { parseSecrets, requestDeployApi } from './api.js';
 import { getOrkifyConfig } from './config.js';
 import {
@@ -100,7 +101,7 @@ export class DeployExecutor {
     const tarPath = join(releasesDir, `v${this.cmd.version}.tar.gz`);
 
     try {
-      mkdirSync(releasesDir, { recursive: true });
+      ensurePrivateDir(releasesDir);
 
       // 1. Fetch secrets. First, so that a failure leaves the releases untouched.
       this.reportPhase('downloading');

@@ -20,7 +20,7 @@ import { CachePrimary } from '@orkify/cache/primary';
 import cluster, { type Worker } from 'node:cluster';
 import { type Server } from 'node:net';
 import { CACHE_FLUSH_TIMEOUT, METRICS_PROBE_IMPORT } from '../constants.js';
-import { createStickyServer, StickySessions } from './sticky.js';
+import { createStickyServer, encodeFirstData, StickySessions } from './sticky.js';
 
 // Force round-robin scheduling on all platforms
 // By default, Windows uses "shared handle" where workers compete for connections,
@@ -626,6 +626,7 @@ function setupStickyServer(port: number): void {
   const server = createStickyServer((socket, buffer) => {
     const activeWorkers = Array.from(workers.values()).filter((w) => w.ready);
     if (activeWorkers.length === 0) {
+      socket.resume(); // Closing with unread data would reset the connection
       socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n', () => socket.destroy());
       return;
     }
@@ -643,7 +644,7 @@ function setupStickyServer(port: number): void {
 
     // Send in the format that @socket.io/sticky's setupWorker expects
     targetWorker.worker.send(
-      { type: 'sticky:connection', data: buffer.toString() },
+      { type: 'sticky:connection', data: encodeFirstData(buffer) },
       socket,
       { keepOpen: false },
       (err: Error | null) => {

@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DEPLOY_META_FILE, LAST_DEPLOYED_FILE } from '../constants.js';
+import { PRIVATE_FILE_MODE } from '../private-files.js';
 import { getOrkifyConfig } from './config.js';
 
 export interface DeployMeta {
@@ -37,7 +38,11 @@ function readJson<T>(file: string): null | T {
 }
 
 function writeJson(file: string, data: unknown): void {
-  writeFileSync(`${file}.tmp`, JSON.stringify(data), 'utf-8');
+  // Names the release and its artifact, like the snapshot: for the owner only
+  writeFileSync(`${file}.tmp`, JSON.stringify(data), {
+    encoding: 'utf-8',
+    mode: PRIVATE_FILE_MODE,
+  });
   renameSync(`${file}.tmp`, file);
 }
 

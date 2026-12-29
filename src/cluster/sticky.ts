@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
 import { STICKY_FIRST_DATA_TIMEOUT, STICKY_MAX_PINNED, STICKY_MAX_SESSIONS } from '../constants.js';
@@ -68,17 +69,38 @@ export class StickySessions<W> {
 
 /**
  * TCP server that passes each connection on together with its first data, which is
- * needed to choose a worker. `onFirstData` has to hand over or end the socket.
+ * needed to choose a worker. `onFirstData` has to hand over the socket, or
+ * resume and end it.
+ *
+ * Nothing after the first data is read: it would be lost, because the worker only
+ * gets what is still in the kernel when the socket arrives there. `pause()` is too
+ * late for that, Node.js goes on reading into the buffer of the stream. But with a
+ * `highWaterMark` of 0 and no 'data' listener, it stops reading after each chunk,
+ * and starts again only when more is asked for.
  */
 export function createStickyServer(
   onFirstData: (socket: Socket, data: Buffer) => void,
   timeout = STICKY_FIRST_DATA_TIMEOUT
 ): Server {
-  return createServer((socket) => {
+  return createServer({ highWaterMark: 0 }, (socket) => {
     // Clients can disconnect at any time; the socket closes itself after an error
     socket.on('error', () => {});
     // Node.js clears this timeout when the socket is handed to a worker
     socket.setTimeout(timeout, () => socket.destroy());
-    socket.once('data', (data) => onFirstData(socket, data));
+    socket.on('readable', function onReadable() {
+      const data = socket.read() as Buffer | null;
+      if (!data) return; // The client has closed the connection
+      socket.off('readable', onReadable);
+      onFirstData(socket, data);
+    });
   });
+}
+
+/**
+ * First data in the form that is sent to a worker. Workers pass it to `Buffer.from()`,
+ * as in @socket.io/sticky, which takes both forms. It stays a string as in that package
+ * whenever possible, but a string would damage binary data, e.g. of an upload.
+ */
+export function encodeFirstData(data: Buffer): Buffer | string {
+  return isUtf8(data) ? data.toString() : data;
 }

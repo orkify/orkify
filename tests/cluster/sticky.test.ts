@@ -1,6 +1,6 @@
 import { type AddressInfo, connect, type Server, type Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createStickyServer, StickySessions } from '../../src/cluster/sticky.js';
+import { createStickyServer, encodeFirstData, StickySessions } from '../../src/cluster/sticky.js';
 
 describe('StickySessions', () => {
   const workers = ['a', 'b', 'c', 'd'];
@@ -75,7 +75,7 @@ describe('createStickyServer', () => {
   let onFirstData: ReturnType<typeof vi.fn<(socket: Socket, data: Buffer) => void>>;
 
   async function start(timeout?: number): Promise<Socket> {
-    onFirstData = vi.fn((socket: Socket) => socket.end('done'));
+    onFirstData = vi.fn((socket: Socket) => socket.resume().end('done'));
     server = createStickyServer(onFirstData, timeout);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     return open();
@@ -102,6 +102,37 @@ describe('createStickyServer', () => {
     expect(onFirstData.mock.calls[0][1].toString()).toBe('hello');
   });
 
+  it('leaves everything after the first data to the worker', async () => {
+    const client = await start();
+    let held: Socket | undefined;
+    onFirstData.mockImplementation((socket) => (held = socket));
+    client.write('head');
+    await vi.waitFor(() => expect(held).toBeDefined());
+
+    // The transfer to a worker takes a while. Data that is read here meanwhile is lost
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => client.write('body', resolve));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const bytesRead = held?.bytesRead;
+
+    client.end();
+    let rest = '';
+    held?.on('data', (data) => (rest += data));
+    await new Promise((resolve) => held?.once('close', resolve));
+    expect(onFirstData).toHaveBeenCalledOnce();
+    expect(onFirstData.mock.calls[0][1].toString()).toBe('head');
+    expect(bytesRead).toBe(4);
+    expect(rest).toBe('body'.repeat(5));
+  });
+
+  it('closes connections that end without any data', async () => {
+    const client = await start();
+    client.end();
+    await closed(client);
+    expect(onFirstData).not.toHaveBeenCalled();
+  });
+
   it('survives connections that are reset before they send anything', async () => {
     const client = await start();
     const other = await open();
@@ -123,5 +154,18 @@ describe('createStickyServer', () => {
     const client = await start(50);
     await closed(client);
     expect(onFirstData).not.toHaveBeenCalled();
+  });
+});
+
+describe('encodeFirstData', () => {
+  it('sends text as a string, as @socket.io/sticky does', () => {
+    expect(encodeFirstData(Buffer.from('GET /?q=\u00fc'))).toBe('GET /?q=\u00fc');
+  });
+
+  it.each([
+    ['binary data', Buffer.from([0x61, 0xff, 0x00, 0x80])],
+    ['text that is cut inside a character', Buffer.from('\u20ac').subarray(0, 2)],
+  ])('does not change %s', (_, data) => {
+    expect(Buffer.from(encodeFirstData(data) as Buffer)).toEqual(data);
   });
 });

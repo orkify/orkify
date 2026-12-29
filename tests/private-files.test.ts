@@ -10,7 +10,12 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { makeHomePrivate, mkdirPrivate, withPrivateUmask } from '../src/private-files.js';
+import {
+  ensurePrivateDir,
+  makeHomePrivate,
+  mkdirPrivate,
+  withPrivateUmask,
+} from '../src/private-files.js';
 
 const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
 
@@ -77,6 +82,21 @@ describe.skipIf(process.platform === 'win32')('private files', () => {
 
   it('accepts that there is no home yet', () => {
     expect(makeHomePrivate(true, home)).toBe(true);
+  });
+
+  it('closes a directory that an older version left open, and keeps what is in it', () => {
+    const releases = join(dir, 'releases');
+    mkdirSync(releases);
+    chmodSync(releases, 0o775);
+    writeFileSync(join(releases, 'app.js'), '');
+    chmodSync(join(releases, 'app.js'), 0o644);
+
+    ensurePrivateDir(releases);
+    expect(mode(releases)).toBe('700');
+    expect(mode(join(releases, 'app.js'))).toBe('644');
+
+    ensurePrivateDir(join(dir, 'new', 'releases'));
+    expect(mode(join(dir, 'new', 'releases'))).toBe('700');
   });
 
   it('creates private directories and restores the umask', () => {

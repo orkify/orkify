@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -48,6 +48,22 @@ describe('last deployed release', () => {
       artifactId: 'artifact-1',
       release: { dir: previous },
     });
+  });
+
+  it.skipIf(process.platform === 'win32')('is recorded in a file for the owner only', () => {
+    const previous = process.umask(0o022);
+    try {
+      const dir = addRelease(1);
+      recordLastDeployed(deploysDir, dir);
+      for (const file of [
+        join(deploysDir, 'last-deployed.json'),
+        join(dir, 'orkify-deploy-meta.json'),
+      ]) {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      process.umask(previous);
+    }
   });
 
   it('does not record a release that has not succeeded', () => {
