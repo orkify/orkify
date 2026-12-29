@@ -91,9 +91,13 @@ export class Orchestrator extends EventEmitter {
     if (printable(name) !== name) {
       throw new Error(`Process name contains control or invisible characters: ${printable(name)}`);
     }
-    // Files are named after the process
-    if (/[/\\]/.test(name) || name === '.' || name === '..') {
-      throw new Error(`Process name must not be "." or ".." or contain "/" or "\\": ${name}`);
+    // Files are named after the process. "@scope/app" gets a folder of its own
+    // in the log directory; nothing in a name may lead out of that directory.
+    const parts = name.split('/');
+    if (name.includes('\\') || parts.some((part) => part === '' || part === '.' || part === '..')) {
+      throw new Error(
+        `Process name must not contain "\\", start or end with "/", or have "." or ".." as a part: ${name}`
+      );
     }
     return this.start(payload);
   }

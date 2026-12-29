@@ -11,7 +11,7 @@ async function readPayload(): Promise<string> {
   if (!value) process.exit(0);
   // The new daemon only needs to know that crash recovery has started it
   process.env.ORKIFY_CRASH_RECOVERY = '1';
-  // Up to 1.2.3 the daemon passed the state in the variable itself. Such a daemon
+  // Up to 1.2.2 the daemon passed the state in the variable itself. Such a daemon
   // can still be running after orkify was updated, and starts this new script.
   if (value !== '1') return value;
   return text(process.stdin);

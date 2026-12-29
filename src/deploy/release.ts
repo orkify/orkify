@@ -17,7 +17,7 @@ export interface DeployMeta {
   version: number;
   artifactId: string;
   nextDeploymentId?: string;
-  /** False until the deploy succeeded. Missing in releases of CLI 1.2.3 and older. */
+  /** False until the deploy succeeded. Missing in releases of CLI 1.2.2 and older. */
   deployed?: boolean;
   /** Whether the release was started with secrets. Names and values are not stored. */
   hasSecrets?: boolean;

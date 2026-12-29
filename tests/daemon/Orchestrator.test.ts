@@ -253,12 +253,14 @@ describe('Orchestrator', () => {
       await expect(new Orchestrator().up({ script, cwd: tempDir })).rejects.toThrow('invisible');
     });
 
-    it.each(['../../x', 'a/b', '/tmp/x', 'a\\b', '.', '..'])(
+    it.each(['../../x', 'a/../b', 'a/./b', 'a//b', 'a/', '/tmp/x', 'a\\b', '.', '..'])(
       'refuses a new process named %j, because it is used as a file name',
       async (name) => {
         const orkify = new Orchestrator();
         try {
-          await expect(orkify.up(makePayload(name))).rejects.toThrow('Process name must not be');
+          await expect(orkify.up(makePayload(name))).rejects.toThrow(
+            'Process name must not contain'
+          );
           await expect(orkify.up(makePayload('a\0b'))).rejects.toThrow('control');
           expect(orkify.list()).toEqual([]);
         } finally {
@@ -270,7 +272,7 @@ describe('Orchestrator', () => {
     it('accepts names in all languages', async () => {
       const orkify = new Orchestrator();
       try {
-        const names = ['grüße', '中文', 'emoji-👩\u200d💻', '@scope app'];
+        const names = ['grüße', '中文', 'emoji-👩\u200d💻', '@scope app', '@scope/app', 'a/b/c'];
         for (const name of names) await orkify.up(makePayload(name));
         expect(orkify.list().map((p) => p.name)).toEqual(names);
       } finally {

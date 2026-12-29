@@ -40,9 +40,10 @@ const CREDENTIAL_FILES = ig().add([
 ]);
 
 const PACKAGE_MANAGER_CONFIGS = ['.npmrc', '.yarnrc', '.yarnrc.yml'];
-// A token written into the file. `${NPM_TOKEN}` only names a variable.
+// A token written into the file. `${NPM_TOKEN}` only names a variable, and a
+// key without a value holds nothing. The value is on the same line as the key.
 const PACKAGE_MANAGER_TOKEN =
-  /^[^#;\n]*(?:_authToken|_auth|_password|npmAuthToken|npmAuthIdent)["']?\s*[:=\s]\s*["']?[^\s"'$]/im;
+  /^[^#;\n]*(?:_authToken|_auth|_password|npmAuthToken|npmAuthIdent)["']?(?:[ \t]*[:=][ \t]*|[ \t]+)["']?[^\s"'$:=]/im;
 
 /**
  * Whether a file holds a credential. `.npmrc`, `*.pem` and `*.key` are often

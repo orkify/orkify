@@ -417,6 +417,8 @@ describe('tarball', () => {
       it.each([
         ['.npmrc', '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n@a:registry=https://a.test/'],
         ['.npmrc', '# _authToken=abc\nlegacy-peer-deps=true'],
+        ['.npmrc', '//registry.npmjs.org/:_authToken = ${NPM_TOKEN}'],
+        ['.npmrc', '//registry.npmjs.org/:_authToken=\nlegacy-peer-deps=true'],
         ['.yarnrc.yml', 'npmAuthToken: "${NPM_TOKEN}"\nnodeLinker: node-modules'],
         ['.env.example', 'DB_URL='],
       ])('ships %s without a token in it', async (name, content) => {

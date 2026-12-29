@@ -226,6 +226,13 @@ processes:
     restoreArtifact = lastDeployed = undefined;
   }
 
+  /** The running daemon. Throws if there is none. */
+  function daemonPid(): number {
+    const pid = Number(readFileSync(join(home, '.orkify', 'daemon.pid'), 'utf-8'));
+    process.kill(pid, 0);
+    return pid;
+  }
+
   async function reboot(): Promise<void> {
     const pid = Number(readFileSync(join(home, '.orkify', 'daemon.pid'), 'utf-8'));
     await cli(['kill', '--force']);
@@ -311,7 +318,10 @@ processes:
     restoreArtifact = newer;
     const refused = await cli(['restore']);
     expect(refused.output).toContain('the files of the last deployed release are missing');
-    expect(refused.code).toBe(1);
+    expect(refused.output).toContain('Nothing was restored');
+    // systemd stops the daemon of a start that failed, and the dashboard needs it to deploy
+    expect(refused.code).toBe(0);
+    expect(daemonPid()).toBeGreaterThan(0);
     expect(downloads).toEqual([1]);
 
     restoreArtifact = artifacts[0];
@@ -347,14 +357,15 @@ processes:
       expect((await app()).version).toBe('v1');
     }, 90_000);
 
-    it('restore uses the snapshot, or fails, for a release that has secrets', async () => {
+    it('restore uses the snapshot, or starts nothing, for a release that has secrets', async () => {
       secrets = { APP_SECRET: 'x' };
       await install(1);
       await reboot();
       failing = ['/deploy/restore'];
       const failed = await cli(['restore']);
       expect(failed.output).toContain('its secrets are not available');
-      expect(failed.code).toBe(1);
+      expect(failed.code).toBe(0);
+      expect(daemonPid()).toBeGreaterThan(0);
 
       failing = [];
       await cli(['restore']);

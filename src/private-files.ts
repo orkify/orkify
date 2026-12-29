@@ -47,7 +47,7 @@ function makeEntriesPrivate(dir: string): void {
 }
 
 /**
- * Make an existing orkify home private. Versions up to 1.2.3 created it with the
+ * Make an existing orkify home private. Versions up to 1.2.2 created it with the
  * default modes. Nobody else can pass a private home directory, so its content is
  * only checked if the directory was open, or with `thorough`.
  * Returns false if the home directory is still open to others.

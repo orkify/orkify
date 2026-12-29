@@ -33,7 +33,7 @@ describe.skipIf(IS_WINDOWS)('process names as file names', () => {
   it.each(['up', 'run'])(
     '"%s" refuses a new name that is not a file name',
     (command) => {
-      for (const name of ['../../stray', 'a/b', 'a\\b', '..']) {
+      for (const name of ['../../stray', 'a/../../../stray', '/stray', 'a\\b', '..']) {
         const args = [BIN, command, script, '--name', name];
         const result = spawnSync(process.execPath, args, {
           encoding: 'utf-8',
@@ -41,9 +41,7 @@ describe.skipIf(IS_WINDOWS)('process names as file names', () => {
           timeout: 30_000,
         });
         expect(result.status).toBe(1);
-        expect(result.stderr).toContain(
-          'Process name must not be "." or ".." or contain "/" or "\\"'
-        );
+        expect(result.stderr).toContain('Process name must not contain "\\"');
       }
       expect(strayLogs()).toEqual([]);
     },

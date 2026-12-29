@@ -185,13 +185,22 @@ export const restoreCommand = new Command('restore')
         if (results.length === 0) {
           if (apiKey && !file && !(await hasRunningProcesses())) {
             if (release?.meta.hasSecrets === false) return await startRelease(release, {});
+            // No exit code 1 for these two: the daemon is up and reachable from the
+            // dashboard. Under systemd a failed start would stop it, and with it
+            // the way to deploy again without logging in to the server.
             if (release) {
-              throw new Error(
-                `v${release.meta.version} was not started, because its secrets are not available ` +
-                  `and there is no snapshot. Run "orkify restore" again or deploy it again.`
+              console.error(
+                chalk.red(
+                  `✗ v${printable(release.meta.version)} was not started, because its secrets are not ` +
+                    `available and there is no snapshot. Run "orkify restore" again or deploy it again.`
+                )
               );
+              return;
             }
-            if (remoteError) throw new Error(`Nothing was restored: ${remoteError}`);
+            if (remoteError) {
+              console.error(chalk.red(`✗ Nothing was restored: ${printableMessage(remoteError)}`));
+              return;
+            }
             if (await restoreEmptyHost(apiKey)) return;
           }
           console.log(chalk.gray('No processes to restore'));
