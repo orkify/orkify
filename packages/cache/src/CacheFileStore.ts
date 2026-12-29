@@ -444,7 +444,10 @@ export class CacheFileStore implements ICacheStore {
           if (!prepared) continue;
           this.addDiskMeta(key, prepared.meta);
           void this.dropFromDisk(this.keysOverDiskLimit());
-          if (await this.writeEntry(key, prepared)) saved++;
+          // Not atomic: a rename per entry can take longer than the write (Windows), and
+          // the time is limited. Until the file is complete, reading it is a miss.
+          const write = () => writeFile(prepared.filePath, prepared.content, OWNER_ONLY);
+          if (await this.writeEntry(key, prepared.meta, write)) saved++;
         }
       };
       await Promise.all(Array.from({ length: FLUSH_CONCURRENCY }, work));
@@ -728,17 +731,23 @@ export class CacheFileStore implements ICacheStore {
 
     this.addDiskMeta(key, prepared.meta);
     void this.dropFromDisk(this.keysOverDiskLimit());
-    await this.writeEntry(key, prepared);
+    await this.writeEntry(key, prepared.meta, () =>
+      this.writeAtomic(prepared.filePath, prepared.content)
+    );
     this.persistIndex();
   }
 
   /** Write the file of an entry that is already in the index. False if it could not be saved. */
-  private async writeEntry(key: string, { content, filePath, meta }: PreparedEntry) {
+  private async writeEntry(
+    key: string,
+    meta: DiskMeta,
+    write: () => Promise<void>
+  ): Promise<boolean> {
     let saved = false;
     await this.enqueue(meta.file, async () => {
       if (this.diskIndex.get(key) !== meta) return; // removed or replaced meanwhile
       try {
-        await this.writeAtomic(filePath, content);
+        await write();
         saved = true;
       } catch {
         // Disk write failed — the entry is lost

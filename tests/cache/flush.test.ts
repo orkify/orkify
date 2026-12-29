@@ -1,13 +1,17 @@
 import type * as Fs from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CacheFileStore } from '../../packages/cache/src/CacheFileStore.js';
 
-/** Files written by the store, in order, and a hook that runs on each write. */
-const disk = vi.hoisted(() => ({ onWrite: (_path: string): void => {}, writes: [] as string[] }));
+/** Files written by the store, in order, and hooks that run on each write and rename. */
+const disk = vi.hoisted(() => ({
+  onRename: (_path: string): void => {},
+  onWrite: (_path: string): void => {},
+  writes: [] as string[],
+}));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof FsPromises>();
@@ -16,7 +20,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     disk.onWrite(path);
     await real.writeFile(path, data);
   };
-  return { ...real, writeFile };
+  const rename = async (from: string, to: string): Promise<void> => {
+    disk.onRename(to);
+    await real.rename(from, to);
+  };
+  return { ...real, rename, writeFile };
 });
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof Fs>();
@@ -53,6 +61,7 @@ describe('CacheFileStore flush', () => {
     vi.stubEnv('HOME', home);
     stores = [];
     disk.writes = [];
+    disk.onRename = () => {};
     disk.onWrite = () => {};
   });
 
@@ -113,6 +122,46 @@ describe('CacheFileStore flush', () => {
       expect(open().get('visits')).toBe(1);
     }
   );
+
+  // On Windows a rename takes longer than the write itself. With one per entry, the
+  // time was up before the oldest entries were saved.
+  it.each(['flush', 'flushSync'] as const)(
+    '%s spends the time limit on one disk operation per entry',
+    async (method) => {
+      const store = open();
+      fill(store, 100);
+
+      // Each write and each rename takes 10 ms: enough time for 150 of them
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const takeTime = (path: string): void => {
+        if (path.includes('entries')) vi.setSystemTime(Date.now() + 10);
+      };
+      disk.onWrite = takeTime;
+      disk.onRename = takeTime;
+      await store[method](1500);
+
+      expect(savedKeys()).toHaveLength(100);
+      expect(await open().getAsync('key-0')).toBe('value-0');
+    }
+  );
+
+  it('a worker treats an entry file that is still being written as a miss', async () => {
+    const store = open();
+    fill(store, 1);
+    await store.flush();
+    const [file] = readdirSync(join(cacheDir, 'entries'));
+    const path = join(cacheDir, 'entries', file);
+    const content = readFileSync(path, 'utf-8');
+    const worker = new CacheFileStore(NAME, {}, { readOnly: true });
+    stores.push(worker);
+
+    for (const length of [0, 1, content.length - 1]) {
+      writeFileSync(path, content.slice(0, length));
+      expect(await worker.getAsync('key-0')).toBeUndefined();
+    }
+    writeFileSync(path, content);
+    expect(await worker.getAsync('key-0')).toBe('value-0');
+  });
 
   it.each(['flush', 'flushSync'] as const)(
     '%s saves the other entries when one cannot be written',
