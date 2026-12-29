@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { parse, stringify } from 'yaml';
 import type { McpStartPayload, ProcessConfig, SavedState } from '../types/index.js';
 import { validateMcpState } from '../config/schema.js';
 import { SNAPSHOT_FILE } from '../constants.js';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
 
 const STATE_VERSION = 1;
 
@@ -23,15 +24,17 @@ export class StateStore {
     };
 
     // Ensure directory exists
-    const dir = dirname(this.filePath);
-    if (!existsSync(dir)) {
-      await mkdir(dir, { recursive: true });
-    }
+    mkdirPrivate(dirname(this.filePath));
 
     // Atomic write: write to temp file then rename to prevent corruption
     // if the process crashes mid-write
     const tmpPath = this.filePath + '.tmp';
-    await writeFile(tmpPath, stringify(state, { defaultStringType: 'QUOTE_DOUBLE' }), 'utf-8');
+    // A leftover file would keep its mode
+    await rm(tmpPath, { force: true });
+    await writeFile(tmpPath, stringify(state, { defaultStringType: 'QUOTE_DOUBLE' }), {
+      encoding: 'utf-8',
+      mode: PRIVATE_FILE_MODE,
+    });
     await rename(tmpPath, this.filePath);
   }
 

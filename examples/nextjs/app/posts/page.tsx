@@ -20,7 +20,8 @@ export default async function PostsPage() {
         ))}
       </ul>
       <p>
-        <a href="/api/revalidate?tag=posts">Revalidate posts</a>
+        Revalidate:{' '}
+        <code>curl -H &quot;x-revalidate-secret: …&quot; /api/revalidate?tag=posts</code>
       </p>
       <p>
         <a href="/">← Home</a>

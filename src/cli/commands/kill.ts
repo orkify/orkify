@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { daemonClient } from '../../ipc/DaemonClient.js';
 import { stopDaemon } from '../../ipc/stopDaemon.js';
+import { printableMessage } from '../../sanitize.js';
 
 export const killCommand = new Command('kill')
   .description('Kill the ORKIFY daemon')
@@ -18,7 +19,7 @@ export const killCommand = new Command('kill')
         // Daemon closed the connection during shutdown — expected for force kill
         console.log(chalk.yellow('⏹ ORKIFY daemon killed'));
       } else {
-        console.error(chalk.red(`✗ Error: ${message}`));
+        console.error(chalk.red(`✗ Error: ${printableMessage(message)}`));
         process.exit(1);
       }
     } finally {

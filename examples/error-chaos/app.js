@@ -7,6 +7,9 @@
 // Between crashes you'll see normal CPU/memory metrics in the dashboard,
 // just like a real production service that occasionally throws.
 //
+// Demo only: anyone who can reach this server can crash it. Do not expose it, and
+// do not use it as a template.
+//
 // Usage:
 //   orkify up examples/error-chaos/app.js -n chaos
 //   orkify up examples/error-chaos/app.js -n chaos-cluster -w 4

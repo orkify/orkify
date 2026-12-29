@@ -16,6 +16,7 @@ const EXAMPLE_DIR = join(ROOT, 'examples', 'nextjs');
 const PORT = 4220;
 const APP_NAME = 'test-nextjs-cache';
 const WORKERS = 2;
+const REVALIDATE_SECRET = 'test-secret';
 
 /**
  * Helper to extract the rendered timestamp from the HTML response.
@@ -29,6 +30,7 @@ function extractTimestamp(html: string): null | string {
 describe('Next.js Cache Handlers', () => {
   // Build the example app once before all tests
   beforeAll(async () => {
+    process.env.REVALIDATE_SECRET = REVALIDATE_SECRET; // passed on by `orkify up`
     // Clean up stale processes from previous failed runs
     try {
       orkify(`delete ${APP_NAME}`);
@@ -100,8 +102,11 @@ describe('Next.js Cache Handlers', () => {
     expect(tsBefore).toBeTruthy();
 
     // Invalidate the 'posts' tag
-    const { status } = await httpGet(`http://localhost:${PORT}/api/revalidate?tag=posts`);
-    expect(status).toBe(200);
+    const revalidate = async (headers?: Record<string, string>) =>
+      (await fetch(`http://localhost:${PORT}/api/revalidate?tag=posts`, { headers })).status;
+    expect(await revalidate()).toBe(401);
+    expect(await revalidate({ 'x-revalidate-secret': 'wrong' })).toBe(401);
+    expect(await revalidate({ 'x-revalidate-secret': REVALIDATE_SECRET })).toBe(200);
 
     // Fresh content with a new timestamp, once the workers know about it
     await eventually(async () => {

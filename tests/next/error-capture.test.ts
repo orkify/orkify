@@ -145,6 +145,58 @@ describe('browser error capture', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(10);
   });
 
+  describe('query strings and fragments', () => {
+    const secret = 's3cret';
+    /** Mount the component like React would, and report one error. */
+    async function report(props: object): Promise<{ all: string; body: Record<string, string> }> {
+      vi.stubGlobal('location', {
+        href: `https://app.test/reset?token=${secret}&x=1#access_token=${secret}`,
+      });
+      vi.doMock('react', () => ({ useEffect: (effect: () => void) => effect() }));
+      const mod = await import('../../packages/next/src/error-capture.js');
+      vi.doUnmock('react');
+      mod.OrkifyErrorCapture(props);
+      const err = new Error(`GET https://api.test/me?key=${secret} failed`);
+      err.stack = [
+        `Error: GET https://api.test/me?key=${secret} failed`,
+        `    at inline (https://app.test/reset?token=${secret}:10:5)`,
+        `load@https://app.test/_next/static/a.js?dpl=${secret}:3:7`,
+      ].join('\n');
+      mod.reportError(err);
+      const all = fetchSpy.mock.calls[0][1].body;
+      return { all, body: JSON.parse(all) };
+    }
+
+    it('are not reported by default', async () => {
+      const { all, body } = await report({});
+      expect(all).not.toContain(secret);
+      expect(body.url).toBe('https://app.test/reset');
+      expect(body.message).toBe('GET https://api.test/me failed');
+      expect(body.stack.split('\n').slice(1)).toEqual([
+        '    at inline (https://app.test/reset:10:5)',
+        '    at load (https://app.test/_next/static/a.js:3:7)',
+      ]);
+    });
+
+    it('are reported with includeQuery', async () => {
+      const { body } = await report({ includeQuery: true });
+      expect(body.url).toBe(`https://app.test/reset?token=${secret}&x=1#access_token=${secret}`);
+      expect(body.message).toContain(`?key=${secret}`);
+      expect(body.stack).toContain(`?token=${secret}:10:5`);
+    });
+  });
+
+  it.each([
+    ['no URL? None # at all', 'no URL? None # at all'],
+    ['https://a.test/x:1:2', 'https://a.test/x:1:2'],
+    ['(https://a.test/x?q=1:20:30)', '(https://a.test/x:20:30)'],
+    ['see https://a.test/?a=1 and http://b.test/#b', 'see https://a.test/ and http://b.test/'],
+    ['"https://a.test/x?q=1"', '"https://a.test/x"'],
+  ])('stripUrlQueries(%j)', async (text, expected) => {
+    const { stripUrlQueries } = await import('../../packages/next/src/error-capture.js');
+    expect(stripUrlQueries(text)).toBe(expected);
+  });
+
   it('exports OrkifyErrorCapture, reportError, and normalizeStack', async () => {
     const mod = await import('../../packages/next/src/error-capture.js');
     expect(typeof mod.OrkifyErrorCapture).toBe('function');

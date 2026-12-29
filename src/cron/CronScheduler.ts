@@ -147,6 +147,14 @@ export class CronScheduler {
       return;
     }
 
+    // The request carries the secret, so it must not reach another program that
+    // took the port while the process is down
+    if (!this.orchestrator.isServing(processName)) {
+      console.log(`[cron] ${processName}${job.path} — process is not up, skipping`);
+      state.nextRun = this.computeNextRun(job.schedule) ?? new Date(Date.now() + 60_000);
+      return;
+    }
+
     const method = job.method ?? 'GET';
     const timeout = job.timeout ?? DEFAULT_TIMEOUT;
     const headers: Record<string, string> = {};

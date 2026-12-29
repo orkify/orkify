@@ -32,8 +32,8 @@
     "dist/**/*.d.ts"
   ],
   "scripts": {
-    "build": "tsc -p packages/cache/tsconfig.json && tsc -p packages/next/tsconfig.json && tsc -p packages/chat/tsconfig.json && npm run build:widget && tsc",
-    "build:widget": "tsc -p packages/chat/tsconfig.widget.json && esbuild packages/chat/src/widget/index.ts --bundle --minify --outfile=packages/chat/orkify-chat.js --format=iife",
+    "build": "tsc -p packages/cache/tsconfig.json && tsc -p packages/next/tsconfig.json && npm run build:widget && tsc -p packages/chat/tsconfig.json && tsc",
+    "build:widget": "tsc -p packages/chat/tsconfig.widget.json && esbuild packages/chat/src/widget/index.ts --bundle --minify --outfile=packages/chat/orkify-chat.js --format=iife && node scripts/widget-sri.js",
     "dev": "tsc --watch",
     "start": "node dist/cli/index.js",
     "clean": "rm -rf dist coverage packages/cache/dist packages/next/dist",

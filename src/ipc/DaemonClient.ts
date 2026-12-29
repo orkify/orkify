@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,14 @@ import {
   TELEMETRY_DEFAULT_API_HOST,
 } from '../constants.js';
 import { createPidFile } from '../pid-file.js';
-import { createMessageParser, createRequest, serialize } from './protocol.js';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
+import {
+  createMessageParser,
+  createRequest,
+  MAX_MESSAGE_LENGTH,
+  MESSAGE_TOO_LONG,
+  serialize,
+} from './protocol.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -69,7 +76,14 @@ export class DaemonClient {
       });
 
       this.socket.on('data', (chunk) => {
-        const messages = this.messageParser(chunk);
+        let messages: IPCMessage[];
+        try {
+          messages = this.messageParser(chunk);
+        } catch (err) {
+          this.socket?.destroy();
+          this.cleanup(err as Error);
+          return;
+        }
         for (const message of messages) {
           this.handleMessage(message);
         }
@@ -101,6 +115,7 @@ export class DaemonClient {
     const req = createRequest(IPCMessageType.CONFIGURE_TELEMETRY, {
       apiKey: process.env.ORKIFY_API_KEY as string,
       apiHost: process.env.ORKIFY_API_HOST || TELEMETRY_DEFAULT_API_HOST,
+      sourceContext: process.env.ORKIFY_SOURCE_CONTEXT,
     });
     // Fire-and-forget — don't block the caller waiting for a response
     this.socket.write(serialize(req));
@@ -162,9 +177,7 @@ export class DaemonClient {
   }
 
   private async startDaemon(): Promise<void> {
-    if (!existsSync(ORKIFY_HOME)) {
-      mkdirSync(ORKIFY_HOME, { recursive: true });
-    }
+    mkdirPrivate(ORKIFY_HOME);
 
     if (!this.acquireLock()) {
       // Another process is spawning the daemon — wait for socket instead
@@ -181,7 +194,7 @@ export class DaemonClient {
 
     try {
       const daemonScript = join(__dirname, '..', 'daemon', 'index.js');
-      const logFd = openSync(DAEMON_LOG_FILE, 'a');
+      const logFd = openSync(DAEMON_LOG_FILE, 'a', PRIVATE_FILE_MODE);
 
       const child = spawn(process.execPath, [daemonScript], {
         detached: true,
@@ -241,6 +254,9 @@ export class DaemonClient {
       throw new Error('Not connected to daemon');
     }
 
+    const line = serialize(request);
+    if (line.length > MAX_MESSAGE_LENGTH) throw new Error(MESSAGE_TOO_LONG);
+
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(request.id);
@@ -248,7 +264,7 @@ export class DaemonClient {
       }, timeoutMs ?? IPC_RESPONSE_TIMEOUT);
 
       this.pendingRequests.set(request.id, { resolve, reject, timeout });
-      socket.write(serialize(request));
+      socket.write(line);
     });
   }
 
@@ -295,10 +311,10 @@ export class DaemonClient {
     };
   }
 
-  private cleanup(): void {
+  private cleanup(reason = new Error('Connection closed')): void {
     for (const pending of this.pendingRequests.values()) {
       clearTimeout(pending.timeout);
-      pending.reject(new Error('Connection closed'));
+      pending.reject(reason);
     }
     this.pendingRequests.clear();
     this.streamHandlers.clear();

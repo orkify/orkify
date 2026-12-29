@@ -5,12 +5,13 @@ import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import {
-  findKeyByName,
   isIpAllowed,
+  loadMcpConfig,
   LocalConfigVerifier,
-  type RemoteConfigVerifier,
+  type McpConfig,
   startConfigWatcher,
 } from './auth.js';
+import { checkRequestSource } from './request-source.js';
 import { createMcpServer } from './server.js';
 
 export interface HttpOptions {
@@ -37,14 +38,33 @@ const SESSION_TTL_MS = 30 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
 export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpServer> {
-  const verifier =
-    options.tokenVerifier ??
-    (() => {
-      startConfigWatcher();
-      return new LocalConfigVerifier();
-    })();
+  startConfigWatcher();
+  const verifier = options.tokenVerifier ?? new LocalConfigVerifier();
   const app = express();
-  app.use(express.json());
+
+  // Host and Origin check — first, so a refused page learns nothing else
+  app.use('/mcp', (req, res, next) => {
+    let config: Partial<McpConfig> = {};
+    try {
+      config = loadMcpConfig();
+    } catch (err) {
+      console.error('Failed to load MCP config:', (err as Error).message);
+    }
+    const refused = checkRequestSource(
+      { host: req.headers.host, origin: req.headers.origin },
+      {
+        bind: options.bind,
+        cors: options.cors,
+        allowedHosts: config.allowedHosts,
+        allowedOrigins: config.allowedOrigins,
+      }
+    );
+    if (refused) {
+      res.status(403).json({ jsonrpc: '2.0', error: { code: -32000, message: refused } });
+      return;
+    }
+    next();
+  });
 
   // CORS middleware — must run before auth so OPTIONS preflights aren't rejected with 401
   if (options.cors) {
@@ -87,50 +107,23 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
   // Auth middleware on the /mcp endpoint
   app.use('/mcp', requireBearerAuth({ verifier }));
 
-  // IP allowlist middleware — runs after auth, before route handlers
-  const isRemoteVerifier = 'getAllowedIpsForToken' in verifier;
+  // IP allowlist middleware — runs after auth, before route handlers. The address is
+  // the one of the connection; forwarding headers are not trusted.
   app.use('/mcp', (req, res, next) => {
-    // Skip for OPTIONS (no auth on preflights — they're handled by CORS above)
-    if (req.method === 'OPTIONS') {
-      next();
+    const allowedIps = req.auth?.extra?.allowedIps as string[] | undefined;
+    if (!isIpAllowed(req.socket.remoteAddress ?? '', allowedIps)) {
+      res.status(403).json({ error: 'IP address not allowed for this key' });
       return;
     }
-
-    if (isRemoteVerifier) {
-      // Remote verifier: look up allowed IPs by token hash
-      const token = req.auth?.token;
-      if (token) {
-        const allowedIps = (verifier as RemoteConfigVerifier).getAllowedIpsForToken(token);
-        if (allowedIps && allowedIps.length > 0) {
-          const clientIp = req.ip || req.socket.remoteAddress || '';
-          if (!isIpAllowed(clientIp, allowedIps)) {
-            res.status(403).json({ error: 'IP address not allowed for this key' });
-            return;
-          }
-        }
-      }
-    } else {
-      // Local verifier: look up allowed IPs by key name from YAML config
-      const clientId = req.auth?.clientId;
-      if (clientId) {
-        const key = findKeyByName(clientId);
-        if (key?.allowedIps && key.allowedIps.length > 0) {
-          const clientIp = req.ip || req.socket.remoteAddress || '';
-          if (!isIpAllowed(clientIp, key.allowedIps)) {
-            res.status(403).json({ error: 'IP address not allowed for this key' });
-            return;
-          }
-        }
-      }
-    }
-
     next();
   });
+
+  app.use('/mcp', express.json());
 
   // Session management
   const transports = new Map<string, StreamableHTTPServerTransport>();
   const lastActivity = new Map<string, number>();
-  // Maps session ID → clientId of the token that created it.
+  // Maps session ID → token that created it (key names are not unique).
   // Prevents a different key from hijacking another key's session.
   const sessionOwners = new Map<string, string>();
 
@@ -165,7 +158,7 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
       const existing = transports.get(sessionId);
       if (existing) {
         const owner = sessionOwners.get(sessionId);
-        if (owner && req.auth?.clientId !== owner) {
+        if (owner && req.auth?.token !== owner) {
           res.status(403).json({ error: 'Session belongs to a different key' });
           return;
         }
@@ -191,8 +184,8 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
 
     if (transport.sessionId) {
       transports.set(transport.sessionId, transport);
-      if (req.auth?.clientId) {
-        sessionOwners.set(transport.sessionId, req.auth.clientId);
+      if (req.auth?.token) {
+        sessionOwners.set(transport.sessionId, req.auth.token);
       }
       touchSession(transport.sessionId);
     }
@@ -213,7 +206,7 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
     }
 
     const owner = sessionOwners.get(sessionId);
-    if (owner && req.auth?.clientId !== owner) {
+    if (owner && req.auth?.token !== owner) {
       res.status(403).json({ error: 'Session belongs to a different key' });
       return;
     }
@@ -227,7 +220,7 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
     if (sessionId) {
       const owner = sessionOwners.get(sessionId);
-      if (owner && req.auth?.clientId !== owner) {
+      if (owner && req.auth?.token !== owner) {
         res.status(403).json({ error: 'Session belongs to a different key' });
         return;
       }

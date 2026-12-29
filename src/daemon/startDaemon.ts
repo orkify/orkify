@@ -3,7 +3,6 @@ import {
   closeSync,
   createReadStream,
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   unlinkSync,
@@ -18,13 +17,13 @@ import type {
   DeploySettings,
   KillPayload,
   LogsPayload,
-  McpRemoteConfig,
   McpStartPayload,
   ProcessConfig,
   ProjectConfig,
   RestorePayload,
   SnapPayload,
   TargetPayload,
+  TelemetryConfigPayload,
   UpPayload,
 } from '../types/index.js';
 import { AlertEvaluator } from '../alerts/AlertEvaluator.js';
@@ -42,12 +41,15 @@ import { CronScheduler } from '../cron/CronScheduler.js';
 import { CommandPoller } from '../deploy/CommandPoller.js';
 import { getOrkifyConfig } from '../deploy/config.js';
 import { DeployExecutor } from '../deploy/DeployExecutor.js';
+import { releaseEnv } from '../deploy/release.js';
 import { type ClientConnection, DaemonServer } from '../ipc/DaemonServer.js';
 import { createResponse } from '../ipc/protocol.js';
 import { maxShutdownTime } from '../ipc/shutdown-time.js';
+import { isLogTarget, logFile } from '../log-files.js';
 import { RemoteConfigVerifier } from '../mcp/auth.js';
 import { type McpHttpServer, startMcpHttpServer } from '../mcp/http.js';
 import { createPidFile } from '../pid-file.js';
+import { makeHomePrivate, mkdirPrivate } from '../private-files.js';
 import { TelemetryReporter } from '../telemetry/TelemetryReporter.js';
 import { Orchestrator } from './Orchestrator.js';
 
@@ -150,8 +152,9 @@ async function readLogFiles(
   const files: string[] = [];
 
   if (target !== 'all') {
-    const outFile = join(LOGS_DIR, `${target}.stdout.log`);
-    const errFile = join(LOGS_DIR, `${target}.stderr.log`);
+    if (!isLogTarget(target)) throw new Error('Invalid log target');
+    const outFile = logFile(target, 'stdout');
+    const errFile = logFile(target, 'stderr');
     if (existsSync(outFile)) files.push(outFile);
     if (existsSync(errFile)) files.push(errFile);
   } else {
@@ -189,9 +192,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     };
   }
 
-  // Ensure home directory exists
-  if (!existsSync(ORKIFY_HOME)) {
-    mkdirSync(ORKIFY_HOME, { recursive: true });
+  mkdirPrivate(ORKIFY_HOME);
+  if (!makeHomePrivate(true)) {
+    console.warn(`${ORKIFY_HOME} can be read by other users, and its mode cannot be changed`);
   }
 
   // Acquire exclusive PID lock — throws if another daemon is running
@@ -512,7 +515,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         script: join(currentLink, c.script),
         cwd: currentLink,
       }));
-      const result = await orchestrator.reconcile(configs, p.secrets);
+      const result = await orchestrator.reconcile(configs, releaseEnv(currentLink, p.secrets));
 
       // Register cron jobs for started/restarted processes
       for (const config of configs) {
@@ -526,7 +529,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   });
 
   server.registerHandler(IPCMessageType.CONFIGURE_TELEMETRY, async (request) => {
-    const payload = request.payload as { apiKey: string; apiHost: string };
+    const payload = request.payload as TelemetryConfigPayload;
 
     if (telemetry) {
       // Already configured — nothing to do
@@ -537,6 +540,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       return createResponse(request.id, true, { configured: false, reason: 'no_key' });
     }
 
+    if (payload.sourceContext) process.env.ORKIFY_SOURCE_CONTEXT = payload.sourceContext;
     const config = { apiKey: payload.apiKey, apiHost: payload.apiHost };
     telemetry = new TelemetryReporter(config, orchestrator, configStore, alertEvaluator);
     telemetry.start();
@@ -599,6 +603,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     const env: Record<string, string> = {};
     if (process.env.ORKIFY_API_KEY) env.ORKIFY_API_KEY = process.env.ORKIFY_API_KEY;
     if (process.env.ORKIFY_API_HOST) env.ORKIFY_API_HOST = process.env.ORKIFY_API_HOST;
+    if (process.env.ORKIFY_SOURCE_CONTEXT) {
+      env.ORKIFY_SOURCE_CONTEXT = process.env.ORKIFY_SOURCE_CONTEXT;
+    }
     const processes = orchestrator.getRunningConfigs();
 
     return createResponse(request.id, true, {
@@ -748,29 +755,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   });
 
   // Config-driven MCP lifecycle: start/stop MCP server based on remote config
-  configStore.on('config:updated', async (config: ProjectConfig, _prevMcp?: McpRemoteConfig) => {
-    const mcpConfig = config.mcp;
-    if (mcpConfig.enabled && !mcpServer && mcpOptions?.transport === 'advanced-http') {
-      try {
-        mcpServer = await startMcpHttpServer({
-          port: mcpOptions.port,
-          bind: mcpOptions.bind,
-          cors: mcpOptions.cors,
-          skipSignalHandlers: true,
-          tokenVerifier: new RemoteConfigVerifier(configStore),
-        });
-        console.log(
-          `MCP advanced-http server started on http://${mcpOptions.bind}:${mcpOptions.port}/mcp`
-        );
-      } catch (err) {
-        console.error('Failed to start MCP advanced-http server:', (err as Error).message);
-      }
-    } else if (!mcpConfig.enabled && mcpServer && mcpOptions?.transport === 'advanced-http') {
+  async function syncMcpServer({ mcp }: ProjectConfig): Promise<void> {
+    if (mcpOptions?.transport !== 'advanced-http') return;
+
+    if (mcp.enabled && !mcpServer) {
+      mcpServer = await startMcpHttpServer({
+        port: mcpOptions.port,
+        bind: mcpOptions.bind,
+        cors: mcpOptions.cors,
+        skipSignalHandlers: true,
+        tokenVerifier: new RemoteConfigVerifier(configStore),
+      });
+      console.log(
+        `MCP advanced-http server started on http://${mcpOptions.bind}:${mcpOptions.port}/mcp`
+      );
+    } else if (!mcp.enabled && mcpServer) {
       await mcpServer.shutdown();
       mcpServer = null;
       console.log('MCP advanced-http server stopped (disabled via config)');
     }
     // If keys changed while running: no restart needed, verifier reads from ConfigStore live
+  }
+
+  configStore.on('config:updated', (config: ProjectConfig) => {
+    // Nobody awaits a listener: a rejection would end the daemon and all apps
+    syncMcpServer(config).catch((err: Error) => {
+      console.error('Failed to apply the MCP config from the dashboard:', err.message);
+    });
   });
 
   // Release PID lock and clean up socket

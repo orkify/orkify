@@ -200,3 +200,31 @@ describe('formatProcessTable --cache', () => {
     expect(table).toContain('75.0%');
   });
 });
+
+describe('formatProcessTable with control characters', () => {
+  const hostile = 'web\x1b[2J\x1b]0;title\x07\r\nforged\x9b1A';
+
+  it.each([1, 2])('prints them visibly instead of raw (%i workers)', (workers) => {
+    const [worker] = makeProcess().workers;
+    const proc = makeProcess({
+      name: hostile,
+      execMode: hostile as ProcessInfo['execMode'],
+      status: hostile as ProcessInfo['status'],
+      port: hostile as unknown as number,
+      pid: hostile as unknown as number,
+      id: hostile as unknown as number,
+      workers: Array.from({ length: workers }, (_, id) => ({
+        ...worker,
+        id,
+        pid: hostile as unknown as number,
+        status: hostile as ProcessInfo['status'],
+      })),
+    });
+
+    const table = stripAnsi(formatProcessTable([proc], { verbose: true, showUser: hostile }));
+    // eslint-disable-next-line no-control-regex
+    expect(table).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    expect(table).toContain('web\\x1b[2J');
+    expect(table).not.toMatch(/^forged/m);
+  });
+});

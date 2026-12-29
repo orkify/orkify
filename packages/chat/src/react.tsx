@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { WIDGET_INTEGRITY, WIDGET_SRC } from './embed.js';
 
 interface OrkifyChatProps {
   /** Widget key from the orkify Integrations settings page. */
@@ -15,9 +16,12 @@ interface OrkifyChatProps {
   klipyKey?: string;
   /**
    * URL of the chat widget script.
-   * Defaults to the jsDelivr CDN-hosted version.
+   * Defaults to the jsDelivr copy of this package's version. The browser only
+   * runs it if it is the exact file this version was published with.
    */
   src?: string;
+  /** Subresource Integrity hash for your own `src`. Not checked when omitted. */
+  integrity?: string;
 }
 
 /**
@@ -60,7 +64,8 @@ export function OrkifyChat({
   visitorEmail,
   visitorHash,
   klipyKey,
-  src = 'https://cdn.jsdelivr.net/npm/@orkify/chat/orkify-chat.js',
+  src = WIDGET_SRC,
+  integrity = src === WIDGET_SRC ? WIDGET_INTEGRITY : undefined,
 }: OrkifyChatProps) {
   const loadedRef = useRef(false);
 
@@ -87,11 +92,15 @@ export function OrkifyChat({
 
     const script = document.createElement('script');
     script.src = src;
+    if (integrity) {
+      script.integrity = integrity;
+      script.crossOrigin = 'anonymous'; // required for the check on another origin
+    }
     script.defer = true;
     script.dataset.widgetKey = widgetKey;
     if (klipyKey) script.dataset.klipyKey = klipyKey;
     document.body.appendChild(script);
-  }, [src, widgetKey, klipyKey]);
+  }, [src, integrity, widgetKey, klipyKey]);
 
   return null;
 }

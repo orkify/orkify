@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { LOGS_DIR } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { logFile } from '../../log-files.js';
+import { printable, printableLog, printableMessage } from '../../sanitize.js';
 
 export const logsCommand = new Command('logs')
   .description('Stream logs from process(es)')
@@ -34,10 +36,11 @@ export const logsCommand = new Command('logs')
           processName?: string;
         };
         const prefix = logData.processName
-          ? chalk.cyan(`[${logData.processName}:${logData.workerId}]`)
-          : chalk.cyan(`[worker:${logData.workerId}]`);
+          ? chalk.cyan(`[${printable(logData.processName)}:${printable(logData.workerId)}]`)
+          : chalk.cyan(`[worker:${printable(logData.workerId)}]`);
 
-        const output = logData.type === 'err' ? chalk.red(logData.data) : logData.data;
+        const text = printableLog(logData.data);
+        const output = logData.type === 'err' ? chalk.red(text) : text;
 
         process.stdout.write(`${prefix} ${output}`);
       });
@@ -52,7 +55,7 @@ export const logsCommand = new Command('logs')
       // Keep alive
       await new Promise(() => {});
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     }
   });
@@ -72,11 +75,11 @@ async function showLogFile(
 
   if (name) {
     if (!errOnly) {
-      const outFile = join(LOGS_DIR, `${name}.stdout.log`);
+      const outFile = logFile(name, 'stdout');
       if (existsSync(outFile)) files.push(outFile);
     }
     if (!outOnly) {
-      const errFile = join(LOGS_DIR, `${name}.stderr.log`);
+      const errFile = logFile(name, 'stderr');
       if (existsSync(errFile)) files.push(errFile);
     }
   } else {
@@ -118,7 +121,7 @@ async function tailFile(filePath: string, lines: number): Promise<void> {
 
     rl.on('close', () => {
       for (const line of buffer) {
-        console.log(line);
+        console.log(printableLog(line));
       }
       resolve();
     });

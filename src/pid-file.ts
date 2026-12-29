@@ -1,4 +1,5 @@
 import { closeSync, openSync, unlinkSync, writeSync } from 'node:fs';
+import { PRIVATE_FILE_MODE } from './private-files.js';
 
 /**
  * Create `path` exclusively (O_EXCL) and write our PID into it. Returns the
@@ -7,7 +8,7 @@ import { closeSync, openSync, unlinkSync, writeSync } from 'node:fs';
  * error propagates. Throws EEXIST when the file already exists.
  */
 export function createPidFile(path: string): number {
-  const fd = openSync(path, 'wx');
+  const fd = openSync(path, 'wx', PRIVATE_FILE_MODE);
   try {
     writeSync(fd, String(process.pid));
     return fd;

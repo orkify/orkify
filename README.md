@@ -139,7 +139,7 @@ orkify run app.js -w 4
 --node-args="<args>"      Arguments passed to Node.js (quoted)
 --args="<args>"           Arguments passed to your script (quoted)
 --kill-timeout <ms>       Graceful shutdown timeout (default: 5000)
---max-restarts <count>    Max restart attempts (default: 10)
+--max-restarts <count>    Max restart attempts in a row (default: 10); 60s without a crash reset the count
 --min-uptime <ms>         Min uptime before restart counts (default: 1000)
 --restart-delay <ms>      Delay between restarts (default: 100)
 --sticky                  Enable sticky sessions for WebSocket/Socket.IO
@@ -375,7 +375,7 @@ npm install @orkify/next
 - **Cache handlers** — drop-in replacements for Next.js 16 `'use cache'` and ISR cache, backed by `@orkify/cache`. Tag invalidation propagates across all cluster workers. ISR request coalescing prevents duplicate revalidations.
 - **Browser error tracking** — captures `window.onerror` and unhandled rejections, normalizes cross-browser stacks to V8 format, and relays them through the regular telemetry pipeline. Zero additional API calls.
 - **Server Actions encryption** — auto-generates a stable `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` consistent across workers and reloads.
-- **Security header stripping** — blocks CVE-2025-29927 (middleware bypass) and CVE-2024-46982 (cache poisoning) by stripping dangerous headers from external requests.
+- **Security header stripping** — blocks CVE-2025-29927 (middleware bypass) and CVE-2024-46982 (cache poisoning) by stripping headers that only Next.js itself may set, also behind a reverse proxy on the same host.
 - **Version skew protection** — auto-sets `NEXT_DEPLOYMENT_ID` during deploys so old/new workers coexist safely.
 
 [![@orkify/next](https://img.shields.io/npm/v/@orkify/next?label=%40orkify%2Fnext)](https://www.npmjs.com/package/@orkify/next) **[Full documentation](packages/next/#readme)** | [Example project](examples/nextjs/)
@@ -422,6 +422,8 @@ With defaults, each process uses at most ~1 GB of log storage: one 100 MB active
   myapp.stderr.log-20260217T080000.789.gz
 ```
 
+Files are named after the process, so the name of a new process must not contain `/` or `\`. Existing processes with such a name keep running.
+
 ### Configuration
 
 ```bash
@@ -452,6 +454,8 @@ orkify logs my-api -f
 orkify logs my-api --out
 orkify logs my-api --err
 ```
+
+Colors in log lines are kept. Other terminal escape sequences and control characters are removed, so an app cannot change your terminal through its logs. The log files in `~/.orkify/logs` are not changed.
 
 ### Flushing Logs
 
@@ -554,14 +558,16 @@ The `mcp` section is only present when the MCP HTTP server is running at snapsho
 
 ### Restore behavior
 
-When you run `orkify restore`, the behavior depends on whether an API key and deploy metadata are present:
+`orkify restore` brings back what was running. It never moves to another version — that takes a deploy.
 
-1. **With `ORKIFY_API_KEY` + active deploy** — orkify first tries to restore from the remote deploy API. If the remote call fails, it falls back to the local snapshot file automatically.
-2. **Without API key or deploy** — orkify goes straight to the local snapshot file (`~/.orkify/snapshot.yml`).
-3. **`--no-remote`** — skips the remote deploy check entirely, always uses the local snapshot.
+1. **With `ORKIFY_API_KEY` + a deploy from the dashboard** — orkify starts the release that was last deployed with success on this server. The files come from disk, the secrets from the dashboard. If the files are gone, exactly that artifact is downloaded again. If the dashboard cannot be reached, orkify falls back to the local snapshot file, and without a snapshot it starts the release only if it was deployed without secrets.
+2. **Without API key or deploy, or after `orkify deploy local`** — orkify goes straight to the local snapshot file (`~/.orkify/snapshot.yml`).
+3. **`--no-remote`** — skips the dashboard entirely, always uses the local snapshot.
+
+On a new server with neither a deploy nor a snapshot, orkify asks the dashboard for the last successful deployment of this agent and installs it. An artifact that was only uploaded is not installed.
 
 ```bash
-# Restore from remote deploy (if configured), otherwise snapshot
+# Restore the last deployed release (if any), otherwise the snapshot
 orkify restore
 
 # Always use local snapshot, ignore remote deploy
@@ -614,7 +620,7 @@ processes:
 | `nodeArgs`      | —                  | Node.js CLI flags (e.g. `["--inspect"]`)                 |
 | `args`          | —                  | Script arguments                                         |
 | `killTimeout`   | `5000`             | Graceful shutdown timeout in ms                          |
-| `maxRestarts`   | `10`               | Max auto-restart attempts                                |
+| `maxRestarts`   | `10`               | Max restarts in a row; reset after 60s without a crash   |
 | `minUptime`     | `1000`             | Min uptime before a restart counts toward the limit (ms) |
 | `restartDelay`  | `100`              | Delay between restarts in ms                             |
 | `sticky`        | `false`            | Enable sticky sessions for WebSocket/Socket.IO           |
@@ -684,6 +690,16 @@ sudo chmod 600 /etc/orkify/env
 ```
 
 The service template looks for `/etc/orkify/env` and loads it if present. Variables defined there are available to all orkify-managed processes. The file is read by systemd as root before dropping privileges, so `chmod 600` keeps your secrets safe while still injecting them into the process environment.
+
+`ORKIFY_API_KEY` and `ORKIFY_API_HOST` are the exception: only the orkify daemon uses them. Managed processes and deploy commands do not see them.
+
+### File Permissions
+
+Snapshots, logs and the daemon socket contain or give access to the environment of your apps. orkify therefore keeps `~/.orkify` private: directories are created with mode `0700`, files and the socket with `0600`, and an existing directory from an older version is tightened the first time you run orkify after the update. `sudo orkify list --all-users` keeps working, because root is not affected by these modes.
+
+If another user, such as the one your web server runs as, reads files directly from a release in `~/.orkify/deploys`, let the app serve them through the proxy or copy them to a public directory during the build.
+
+Your apps keep the umask orkify was started with. Do not set `UMask=` in the unit to protect orkify's own files: it is not needed and would apply to everything your apps create.
 
 ### Starting
 
@@ -840,6 +856,24 @@ orkify deploy upload --npm-version-patch
 orkify deploy upload --api-key orkify_xxx
 ```
 
+#### Files that are left out
+
+`deploy upload` and `deploy pack` skip everything in `.gitignore`, `node_modules`, and files that can hold credentials:
+
+- `.env` and `.env.*` (except `.env.example`, `.env.sample` and `.env.template`)
+- `.git-credentials`, `.netrc`, `.pypirc`, `*.p12`, `*.pfx` and SSH keys (`id_rsa`, …)
+- `*.pem` and `*.key` files with a private key. Certificates and public keys are included
+- `.npmrc`, `.yarnrc` and `.yarnrc.yml` with a token written into them. `${NPM_TOKEN}` is fine
+
+The command lists the files it left out for this reason. To ship one anyway, name it in `orkify.yml`:
+
+```yaml
+deploy:
+  install: npm ci
+  include:
+    - .env.production
+```
+
 #### Upload Options
 
 | Flag                  | Description                                       |
@@ -901,6 +935,7 @@ The `deploy` section configures build/install steps. The `processes` section def
 | `install`          | Install command (auto-detected: npm, yarn, pnpm, bun)                                                        |
 | `build`            | Build command (optional, runs after install)                                                                 |
 | `buildEnv`         | Build-time-only env vars (e.g. `NEXT_PUBLIC_*`). Not passed to runtime processes                             |
+| `include`          | Credential-like files to ship anyway, as `.gitignore` patterns ([details](#files-that-are-left-out))         |
 | `crashWindow`      | Seconds to monitor for crashes after deploy (default: 30)                                                    |
 | `sourcemaps`       | `false` excludes `.map` files from the artifact                                                              |
 | `publicSourceMaps` | Next.js: `true` keeps browser source maps public in `.next/static` (default: moved to `.orkify/sourcemaps/`) |
@@ -921,6 +956,8 @@ On deploy (both local and remote), orkify **reconciles** running processes again
 - **Unchanged processes** get a zero-downtime reload in cluster mode, with the new release's environment variables and secrets. In fork mode (one worker) and on Windows they are restarted
 - **Changed processes** (different script, worker count, port, etc.) are replaced, as are cluster processes that never report that they are ready
 - **Removed processes** are stopped
+
+If the project secrets cannot be fetched from the dashboard, the deploy fails before anything changes, and the running version stays.
 
 The daemon keeps the previous release on disk. If the new version does not start, or workers crash within the monitoring window, orkify automatically rolls back to the previous version.
 
@@ -947,7 +984,22 @@ ORKIFY_API_KEY=orkify_xxx orkify up app.js
 
 When your application uses a bundler (webpack, esbuild, turbopack, rollup, vite), errors from minified or bundled code are automatically resolved to their original source locations using source maps.
 
-The daemon reads `.map` files from disk at runtime and resolves every frame in the error's stack trace back to the original file, line, and column. The dashboard then shows the original source code instead of minified output. Resolution happens entirely on your server — source maps and original source code never leave your infrastructure. Unlike services that require uploading maps to external servers, there is no build-time upload step and no risk of source code exposure.
+The daemon reads `.map` files from disk at runtime and resolves every frame in the error's stack trace back to the original file, line, and column. The dashboard then shows the original source code instead of minified output. Resolution happens on your server: the source maps themselves are never uploaded, and there is no build-time upload step.
+
+If the process is connected to the dashboard (`ORKIFY_API_KEY`), the resolved result is part of each error report, and that includes a small piece of your source code:
+
+- **Sent**: for each stack frame of your own code (up to 10 per error, not `node_modules` or Node.js internals), the file path, line, column, and up to 11 lines of source: the line itself, 5 before and 5 after. Without a source map, the same lines of the bundled file. Also the error's name, message and stack, the last log lines of the worker, and process diagnostics such as memory usage.
+- **Not sent**: source maps, whole files, and any code that is not next to a frame of a reported error.
+
+Without an API key nothing is sent. For browser errors you can turn the source lines off with `createErrorHandler({ sourceContext: false })`, see [`@orkify/next`](packages/next/README.md#source-code-in-error-reports). Keep secrets out of source code in any case: a hardcoded key next to a line that throws would be in the report.
+
+To send no source lines at all, for errors on the server as well as in the browser, set `ORKIFY_SOURCE_CONTEXT=off` (or `0` or `false`):
+
+```bash
+ORKIFY_SOURCE_CONTEXT=off ORKIFY_API_KEY=orkify_xxx orkify up app.js
+```
+
+Source maps are still applied: the dashboard shows the original file, line and column of each frame, but no code. Message, stack and log lines are sent as before, so code that your app or Node.js prints there is not removed. Like the API key, this is a setting of the orkify daemon and applies to all its processes. If the daemon is already connected to the dashboard, apply it with `ORKIFY_SOURCE_CONTEXT=off orkify daemon-reload`. If orkify starts at boot, add it to the [environment file](#environment-variables-optional), or it is back on after the next boot.
 
 This works automatically when `.map` files are present alongside the bundled output. All major bundlers include `sourcesContent` in their source maps by default, so resolution works even when original source files aren't on disk.
 
@@ -1087,6 +1139,7 @@ In all cases, cron jobs are re-registered automatically when the process is rest
 | Scenario                             | Behavior                                                                    |
 | ------------------------------------ | --------------------------------------------------------------------------- |
 | Process has no detected port         | Job logs "no port detected, skipping" and advances to next run              |
+| Process is down or restarting        | Job logs "process is not up, skipping" and advances to next run             |
 | Process is stopped (`orkify down`)   | Cron jobs are unregistered immediately                                      |
 | Process is deleted (`orkify delete`) | Cron jobs are unregistered immediately                                      |
 | HTTP request fails or times out      | Error is logged, job advances to next run                                   |
@@ -1246,6 +1299,26 @@ orkify mcp --simple-http --cors "https://dashboard.example.com"
 
 When a specific origin is set (not `*`), the server includes a `Vary: Origin` header for correct HTTP caching. OPTIONS preflight requests are handled automatically and cached for 24 hours.
 
+With CORS enabled for an origin, that origin also passes the `Origin` check below. `--cors "*"` turns the `Origin` check off.
+
+#### Host and Origin Checks
+
+To protect local servers from requests made by web pages (DNS rebinding), the server answers `403` in these cases:
+
+- **`Origin`**: the request has an `Origin` header, and it is neither `localhost`, the bind address, a host in `allowedHosts`, nor an origin in `--cors` or `allowedOrigins`. Clients other than browsers do not send this header and are not affected.
+- **`Host`**: the server is bound to a loopback address (the default, `127.0.0.1`), and the client used a host name other than `localhost`, a loopback address or one in `allowedHosts`. On other bind addresses, the host is only checked if `allowedHosts` is set.
+
+If a reverse proxy in front of the server passes on the public host name (`proxy_set_header Host $host` in nginx), or a web app calls the server, add them to `~/.orkify/mcp.yml`. This applies to `--simple-http` and `--advanced-http`:
+
+```yaml
+allowedHosts:
+  - mcp.example.com
+allowedOrigins:
+  - https://dashboard.example.com
+keys:
+  # ...
+```
+
 ### Key Management
 
 Keys are stored in `~/.orkify/mcp.yml` (created with `0600` permissions):
@@ -1280,7 +1353,7 @@ Each key has:
 
 | Field        | Description                                                      |
 | ------------ | ---------------------------------------------------------------- |
-| `name`       | Identifier for logging and error messages                        |
+| `name`       | Unique identifier for logging and error messages                 |
 | `token`      | Bearer token (`orkify_mcp_` + 48 hex chars)                      |
 | `tools`      | Allowed MCP tools — `["*"]` for all, or explicit list            |
 | `allowedIps` | Optional IP allowlist — individual IPs or CIDRs (all if omitted) |
@@ -1290,20 +1363,51 @@ Each key has:
 ```
 orkify mcp keygen [--name <name>] [--tools <tool,...>] [--allowed-ips <ips>]
 
---name <name>           Key name for identification (default: "default")
+--name <name>           Key name for identification, must be unique (default: "default")
 --tools <tools>         Comma-separated list of allowed tools (default: all)
 --allowed-ips <ips>     Comma-separated IPs or CIDRs (default: all)
 ```
 
 #### Editing Keys
 
-The config file is plain YAML — you can hand-edit it to rename keys, change tool permissions, or remove keys. The server reloads the config on `SIGHUP` or file change (polled every 2 seconds), so changes take effect without restarting.
+The config file is plain YAML — you can hand-edit it to rename keys, change tool permissions, or remove keys. The server reloads the config on `SIGHUP` or file change (polled every 2 seconds), so changes take effect without restarting, also for clients that are already connected.
+
+The rules of a request always come from the token it presents:
+
+- `keygen` refuses to write if `mcp.yml` cannot be read, for example after a typo, so no key gets lost.
+- `keygen` refuses a name that is already in use. If an existing file has several keys with the same name, they all keep working, each with its own `tools` and `allowedIps`, and orkify logs a warning. Rename them to tell them apart.
+- If the same `token` is listed more than once with different `tools` or `allowedIps`, it is refused (401) until only one entry is left.
+- `allowedIps` is compared with the address of the TCP connection. `X-Forwarded-For` and similar headers are ignored, so behind a reverse proxy every client has the address of the proxy: restrict client addresses in the proxy instead. Entries that are not an IP address or CIDR range match nothing.
 
 ### Tool Scoping
 
 When a key has a restricted `tools` list, any call to a tool not in the list returns a `FORBIDDEN` error. This lets you create read-only keys for monitoring dashboards or limited-access keys for specific teams.
 
 Valid tool names: `list`, `logs`, `snap`, `listAllUsers`, `up`, `down`, `restart`, `reload`, `delete`, `restore`, `kill`.
+
+What a scope allows:
+
+| Scope                                         | Allows                                                                                                                                                                      |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list`, `logs`, `listAllUsers`                | Read-only. Logs often contain sensitive data, so give out `logs` with care                                                                                                  |
+| `down`, `restart`, `reload`, `delete`, `kill` | Interrupt processes that already exist. `restart` and `reload` run their script again as it is on disk now                                                                  |
+| `snap`                                        | Overwrite the saved process list (`~/.orkify/snapshot.yml`), which `restore` and autostart use. Includes environment variables unless `noEnv` is set; they are not returned |
+| `restore`                                     | Start every process in the saved snapshot                                                                                                                                   |
+| `up`                                          | Start any script with any Node.js arguments                                                                                                                                 |
+
+> **Tools that start processes are equivalent to shell access.** A key with `up`, `restore` or `*` can run code as the user the daemon runs as. Only give such a key to someone you would give a shell to. The same goes for anything else that starts processes, such as deploy access.
+
+`snap` and `restore` only work on the snapshot of the daemon. They take no file path over MCP and answer with an error if a client sends `file`; use `orkify snap <file>` and `orkify restore <file>` on the command line instead.
+
+### Untrusted Content in Results
+
+Log lines, process names and error messages are written by your applications, and often by their users. They can contain text that tries to give instructions to an AI assistant. orkify helps the assistant tell the difference:
+
+- The first content item of a result is the data. If it can contain such text, a second item says that it is untrusted, and the result has `"com.orkify/untrusted": true` in `_meta`.
+- Escape sequences, control characters and invisible Unicode characters are removed.
+- `logs` returns at most 2,000 lines per file and 200,000 characters in total, keeping the newest. Other values are cut at 8,192 characters.
+
+This lowers the risk but cannot rule it out. Keep a confirmation step for tools that change something, and prefer read-only keys.
 
 ### Available MCP Tools
 

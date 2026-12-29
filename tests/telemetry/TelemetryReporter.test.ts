@@ -35,6 +35,7 @@ vi.mock('../../src/probe/compute-fingerprint.js', () => ({
   computeFingerprint: vi.fn().mockReturnValue('computed-fingerprint-abc'),
   parseFunctionName: vi.fn().mockReturnValue(null),
 }));
+import { ConfigStore } from '../../src/config/ConfigStore.js';
 import {
   TELEMETRY_LOG_FLUSH_MAX_LINES,
   TELEMETRY_LOG_RING_SIZE,
@@ -1210,6 +1211,91 @@ describe('TelemetryReporter', () => {
 
       expect(pendingSpy).toHaveBeenCalledOnce();
     });
+  });
+
+  describe('unusable server responses', () => {
+    const flush = () => vi.advanceTimersByTimeAsync(10_000);
+    const respond = (body: unknown) =>
+      fetchSpy.mockResolvedValue({ ok: true, json: async () => body });
+
+    function startWithStore() {
+      const configStore = new ConfigStore();
+      const updated = vi.fn();
+      configStore.on('config:updated', updated);
+      reporter = new TelemetryReporter(
+        { apiKey: 'test-key', apiHost: 'https://test.api.com' },
+        orchestrator,
+        configStore
+      );
+      vi.mocked(orchestrator.list).mockReturnValue([
+        { name: 'app', id: 0, workers: [] } as unknown as ProcessInfo,
+      ]);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      reporter.start();
+      const warnings = () =>
+        warnSpy.mock.calls.filter((c) => String(c[0]).includes('does not understand')).length;
+      return { configStore, updated, warnings };
+    }
+
+    it('keeps the current config and warns once per streak', async () => {
+      const { configStore, updated, warnings } = startWithStore();
+      const mcp = { enabled: true, keys: [] };
+      respond({ config: { alert_rules: [], mcp }, config_hash: 'good' });
+      await flush();
+      expect(warnings()).toBe(0);
+
+      respond({ config: { mcp: 'broken' }, config_hash: 'bad' });
+      await flush();
+      respond(null);
+      await flush();
+      await flush();
+      expect(warnings()).toBe(1);
+      expect(updated).toHaveBeenCalledOnce();
+      expect(configStore.getHash()).toBe('good');
+      expect(configStore.getMcpConfig()).toEqual(mcp);
+
+      respond({ ok: true });
+      await flush();
+      respond([]);
+      await flush();
+      expect(warnings()).toBe(2);
+    });
+
+    it('gives listeners a complete config when the server leaves out a part', async () => {
+      const { updated } = startWithStore();
+      respond({ config: { alert_rules: [] }, config_hash: 'h' });
+      await flush();
+      expect(updated.mock.calls[0][0]).toEqual({
+        alert_rules: [],
+        mcp: { enabled: false, keys: [] },
+      });
+    });
+
+    it('does not send the data again when the response cannot be read', async () => {
+      startWithStore();
+      fetchSpy.mockResolvedValue({ ok: true, json: () => Promise.reject(new Error('not JSON')) });
+      (orchestrator as unknown as EventEmitter).emit('process:start', {
+        processName: 'app',
+        processId: 0,
+      });
+      await flush();
+      await flush();
+      expect(JSON.parse(fetchSpy.mock.calls[0][1].body).events).toHaveLength(1);
+      expect(JSON.parse(fetchSpy.mock.calls[1][1].body).events).toHaveLength(0);
+    });
+  });
+
+  it('ignores an error report that cannot be processed', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    reporter.start();
+    expect(() =>
+      (orchestrator as unknown as EventEmitter).emit('worker:error:captured', {
+        processName: 'app',
+        workerId: 0,
+        error: null,
+      })
+    ).not.toThrow();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('invalid error report'));
   });
 
   describe('subscription_inactive notice', () => {

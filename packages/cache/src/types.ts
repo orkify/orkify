@@ -2,6 +2,8 @@ export interface CacheConfig {
   defaultTtl?: number; // seconds, undefined = no expiry
   fileBacked?: boolean; // file-backed cold layer (default: true)
   maxCounters?: number; // cap for incr() entries, separate from maxEntries
+  maxDiskEntries?: number; // cap for entries in the disk layer
+  maxDiskSize?: number; // bytes — cap for the disk layer
   maxEntries?: number;
   maxMemorySize?: number; // bytes — triggers byte-based LRU when set
   maxValueSize?: number; // bytes

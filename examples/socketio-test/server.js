@@ -29,6 +29,7 @@ const httpServer = createServer((req, res) => {
 });
 
 const io = new Server(httpServer, {
+  // Demo only: list the origins of your own site here, or any website can connect
   cors: { origin: '*' },
 });
 

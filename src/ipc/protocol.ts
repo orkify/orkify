@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import type { IPCMessage, IPCRequest, IPCResponse } from '../types/index.js';
 import { IPCMessageType } from '../constants.js';
 
@@ -34,39 +35,49 @@ export function serialize(message: IPCMessage): string {
   return JSON.stringify(message) + DELIMITER;
 }
 
-// Max buffer size: 10MB. Prevents unbounded memory growth from
-// malformed data that never includes a newline delimiter.
-const MAX_BUFFER_SIZE = 10 * 1024 * 1024;
+/** Longest message in either direction. Limits what a sender can make us buffer. */
+export const MAX_MESSAGE_LENGTH = 10 * 1024 * 1024;
+export const MESSAGE_TOO_LONG = 'IPC message is too long (limit: 10 MB)';
 
+function isMessage(value: unknown): value is IPCMessage {
+  const message = value as IPCMessage | null;
+  return typeof message?.type === 'string' && typeof message.id === 'string';
+}
+
+/**
+ * Returns a function that turns received chunks into messages. Lines that are not
+ * a message are logged and skipped. It throws if a line is too long: the rest of
+ * the stream cannot be used then, so the caller has to close the connection.
+ */
 export function createMessageParser(): (chunk: Buffer) => IPCMessage[] {
-  let buffer = '';
+  const decoder = new StringDecoder('utf8');
+  let incomplete = '';
 
   return (chunk: Buffer): IPCMessage[] => {
-    buffer += chunk.toString();
+    const lines = decoder.write(chunk).split(DELIMITER);
+    lines[0] = incomplete + lines[0];
 
-    // Guard against unbounded buffer growth
-    if (buffer.length >= MAX_BUFFER_SIZE) {
-      console.error(`IPC message buffer exceeded ${MAX_BUFFER_SIZE} bytes, discarding`);
-      buffer = '';
-      throw new Error('IPC message buffer overflow');
+    if (lines.some((line) => line.length >= MAX_MESSAGE_LENGTH)) {
+      incomplete = '';
+      throw new Error(MESSAGE_TOO_LONG);
     }
+    incomplete = lines.pop() as string;
 
     const messages: IPCMessage[] = [];
-    let delimiterIndex: number;
-
-    while ((delimiterIndex = buffer.indexOf(DELIMITER)) !== -1) {
-      const messageStr = buffer.slice(0, delimiterIndex);
-      buffer = buffer.slice(delimiterIndex + 1);
-
-      if (messageStr.trim()) {
-        try {
-          messages.push(JSON.parse(messageStr));
-        } catch {
-          console.error('Failed to parse IPC message:', messageStr.slice(0, 200));
-        }
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let message: unknown;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        // Handled below. The content is not logged, it can contain secrets.
+      }
+      if (isMessage(message)) {
+        messages.push(message);
+      } else {
+        console.error(`Ignored an invalid IPC message (${line.length} characters)`);
       }
     }
-
     return messages;
   };
 }

@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import type { ProcessInfo, TargetPayload } from '../../types/index.js';
 import { IPCMessageType } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { printable, printableMessage } from '../../sanitize.js';
 import { formatProcessTable } from './list.js';
 
 export const restartCommand = new Command('restart')
@@ -22,7 +23,7 @@ export const restartCommand = new Command('restart')
           console.log(chalk.gray('No processes to restart'));
         } else {
           for (const info of results) {
-            console.log(chalk.green(`↻ Process "${info.name}" restarted`));
+            console.log(chalk.green(`↻ Process "${printable(info.name)}" restarted`));
           }
 
           const listResponse = await daemonClient.request(IPCMessageType.LIST);
@@ -31,11 +32,11 @@ export const restartCommand = new Command('restart')
           }
         }
       } else {
-        console.error(chalk.red(`✗ Failed to restart: ${response.error}`));
+        console.error(chalk.red(`✗ Failed to restart: ${printableMessage(response.error)}`));
         process.exit(1);
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();

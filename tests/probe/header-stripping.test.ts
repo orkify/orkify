@@ -16,7 +16,7 @@ describe('header stripping via metrics probe', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function spawnServer(): Promise<{
+  function spawnServer(setup = ''): Promise<{
     port: number;
     kill: () => void;
     request: (headers: Record<string, string>) => Promise<Record<string, string>>;
@@ -28,6 +28,7 @@ describe('header stripping via metrics probe', () => {
         script,
         `
 import { createServer } from 'node:http';
+${setup}
 const server = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(req.headers));
@@ -83,22 +84,29 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
     }
   }, 15000);
 
-  it('preserves x-middleware-subrequest from loopback (127.0.0.1)', async () => {
-    const server = await spawnServer();
-    try {
-      // Requests from 127.0.0.1 should NOT have headers stripped
-      const headers = await server.request({ 'x-middleware-subrequest': 'test-value' });
-      expect(headers['x-middleware-subrequest']).toBe('test-value');
-    } finally {
-      server.kill();
-    }
-  }, 15000);
+  it.each(['x-middleware-subrequest', 'x-now-route-matches'])(
+    'strips %s for local clients too, such as a reverse proxy on the same host',
+    async (name) => {
+      const server = await spawnServer();
+      try {
+        const headers = await server.request({ [name]: 'test-value' });
+        expect(headers[name]).toBeUndefined();
+      } finally {
+        server.kill();
+      }
+    },
+    15000
+  );
 
-  it('preserves x-now-route-matches from loopback (127.0.0.1)', async () => {
-    const server = await spawnServer();
+  it("keeps x-middleware-subrequest only with the framework's own id", async () => {
+    const server = await spawnServer(
+      `globalThis[Symbol.for('@next/middleware-subrequest-id')] = 'the-id';`
+    );
     try {
-      const headers = await server.request({ 'x-now-route-matches': 'test-value' });
-      expect(headers['x-now-route-matches']).toBe('test-value');
+      const send = (id: string) =>
+        server.request({ 'x-middleware-subrequest': 'value', 'x-middleware-subrequest-id': id });
+      expect((await send('the-id'))['x-middleware-subrequest']).toBe('value');
+      expect((await send('other'))['x-middleware-subrequest']).toBeUndefined();
     } finally {
       server.kill();
     }

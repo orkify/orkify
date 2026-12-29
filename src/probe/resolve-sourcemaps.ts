@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } fro
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { type RawSourceMap, SourceMapConsumer } from 'source-map-js';
 import type { SourceContextFrame } from '../types/index.js';
+import { TELEMETRY_MAX_SOURCE_FRAMES } from '../constants.js';
 import { PRIVATE_SOURCEMAP_DIR } from '../deploy/sourcemaps.js';
 
 interface TopFrame {
@@ -30,6 +31,133 @@ const SOURCE_PROTOCOL_RE =
 
 /** Max bytes to read from the tail of a file to find sourceMappingURL. */
 const TAIL_BYTES = 512;
+
+// Reading and parsing a map blocks the daemon, and errors can arrive in bursts. So
+// parsed maps are kept, and there are limits for the size of a file and for the time
+// spent on one error.
+export const MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_CACHED_MAPS = 16;
+/** Estimated memory of all cached maps. A larger map is parsed for each error. */
+export const MAX_CACHED_BYTES = 160 * 1024 * 1024;
+/** Heap used per character of `mappings` once decoded; measured 14 to 18. */
+export const BYTES_PER_MAPPING_CHAR = 16;
+const MAX_CACHED_REFERENCES = 256;
+/** Once an error took this long, no more files are loaded for it. Cached maps still apply. */
+const LOAD_BUDGET_MS = 250;
+/** Free the memory when errors stop. */
+const CACHE_IDLE_MS = 10 * 60 * 1000;
+
+/** Cached values belong to one version of a file: a deploy can replace it under the same path. */
+interface CacheEntry<T> {
+  bytes: number;
+  value: T;
+  version: string;
+}
+
+/** Results of reading a file. Least recently used first. */
+class FileCache<T> {
+  private entries = new Map<string, CacheEntry<T>>();
+  private bytes = 0;
+
+  constructor(
+    private maxEntries: number,
+    private maxBytes = Infinity,
+    private extraBytes: (value: T) => number = () => 0
+  ) {}
+
+  /** The cached value for `file`, or what `load` returns. `undefined` if it is too large or too late. */
+  get(file: string, deadline: number, load: () => T): T | undefined {
+    const stats = statSync(file);
+    const version = `${stats.ino}:${stats.mtimeMs}:${stats.size}`;
+    let entry = this.entries.get(file);
+    if (entry) this.remove(file, entry);
+
+    if (entry?.version !== version) {
+      const loadable = stats.isFile() && stats.size <= MAX_FILE_BYTES;
+      if (!loadable || performance.now() > deadline) return undefined;
+      const value = load();
+      entry = { bytes: stats.size + this.extraBytes(value), value, version };
+    }
+
+    this.entries.set(file, entry);
+    this.bytes += entry.bytes;
+    for (const [oldest, oldEntry] of this.entries) {
+      if (this.entries.size <= this.maxEntries && this.bytes <= this.maxBytes) break;
+      this.remove(oldest, oldEntry);
+    }
+    return entry.value;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.bytes = 0;
+  }
+
+  private remove(file: string, entry: CacheEntry<T>): void {
+    this.entries.delete(file);
+    this.bytes -= entry.bytes;
+  }
+}
+
+interface ParsedMap {
+  consumer: SourceMapConsumer;
+  mappingChars: number;
+}
+
+/** Length of the encoded mappings, also of a map that consists of sections. */
+function countMappingChars(map: { mappings?: string; sections?: { map: RawSourceMap }[] }): number {
+  if (!map.sections) return map.mappings?.length ?? 0;
+  return map.sections.reduce((sum, section) => sum + (section.map.mappings?.length ?? 0), 0);
+}
+
+type MapReference = 'inline' | { path: string };
+
+/** File with the map (a `.map`, or a bundle with an inline map) → parsed map, null if it is broken. */
+const mapCache = new FileCache<null | ParsedMap>(
+  MAX_CACHED_MAPS,
+  MAX_CACHED_BYTES,
+  (map) => (map?.mappingChars ?? 0) * BYTES_PER_MAPPING_CHAR
+);
+/** Bundle that had to be read completely to look for its map → where the map is. */
+const referenceCache = new FileCache<MapReference | null>(MAX_CACHED_REFERENCES);
+let idleTimer: NodeJS.Timeout | undefined;
+
+function keepCacheAlive(): void {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(clearSourceMapCache, CACHE_IDLE_MS);
+  idleTimer.unref();
+}
+
+export function clearSourceMapCache(): void {
+  mapCache.clear();
+  referenceCache.clear();
+}
+
+/** Parse the map in `file`. `read` returns its JSON. */
+function loadConsumer(
+  file: string,
+  deadline: number,
+  read: () => null | RawSourceMap
+): null | SourceMapConsumer {
+  const load = () => {
+    try {
+      const map = read();
+      if (!map) return null;
+      const consumer = new SourceMapConsumer(map);
+      // Decodes the mappings now, so that it counts towards the budget
+      consumer.originalPositionFor({ line: 1, column: 0 });
+      return { consumer, mappingChars: countMappingChars(map) };
+    } catch {
+      return null; // remembered, so a broken map is not parsed again
+    }
+  };
+  return mapCache.get(file, deadline, load)?.consumer ?? null;
+}
+
+function readInlineSourceMap(file: string): null | RawSourceMap {
+  const url = scanForSourceMapUrl(readFileSync(file, 'utf8'));
+  return url ? parseInlineSourceMap(url) : null;
+}
 
 /**
  * Parse a base64-encoded inline source map from a data: URL.
@@ -59,9 +187,14 @@ function scanForSourceMapUrl(content: string): null | string {
   return null;
 }
 
-function findSourceMap(
-  filePath: string
-): null | { data: RawSourceMap; type: 'inline' } | { path: string; type: 'file' } {
+function toReference(filePath: string, url: null | string): MapReference | null {
+  if (!url) return null;
+  if (url.startsWith('data:')) return 'inline';
+  // External .map file
+  return { path: isAbsolute(url) ? url : join(dirname(filePath), url) };
+}
+
+function findSourceMap(filePath: string, deadline: number): MapReference | null {
   try {
     const stat = statSync(filePath);
     const size = stat.size;
@@ -78,27 +211,14 @@ function findSourceMap(
       closeSync(fd);
     }
 
-    const tail = buf.toString('utf8');
-    let url = scanForSourceMapUrl(tail);
+    const url = scanForSourceMapUrl(buf.toString('utf8'));
+    if (url || readSize === size) return toReference(filePath, url);
 
     // If no match in the tail but we didn't read the whole file, the comment
     // might be a long inline data: URL whose "//# sourceMappingURL=" prefix
     // falls outside our 512-byte window. Fall back to full read.
-    if (!url && readSize < size) {
-      const full = readFileSync(filePath, 'utf8');
-      url = scanForSourceMapUrl(full);
-    }
-
-    if (!url) return null;
-
-    if (url.startsWith('data:')) {
-      const data = parseInlineSourceMap(url);
-      return data ? { type: 'inline', data } : null;
-    }
-
-    // External .map file
-    const resolvedPath = isAbsolute(url) ? url : join(dirname(filePath), url);
-    return { type: 'file', path: resolvedPath };
+    const load = () => toReference(filePath, scanForSourceMapUrl(readFileSync(filePath, 'utf8')));
+    return referenceCache.get(filePath, deadline, load) ?? null;
   } catch {
     return null;
   }
@@ -178,59 +298,24 @@ function resolveDisplayPath(cleanSource: string, mapDir: string): string {
  */
 function resolveFrame(
   frame: SourceContextFrame,
-  consumerCache: Map<string, null | SourceMapConsumer>
+  deadline: number
 ): null | { frame: SourceContextFrame; functionName: null | string } {
   // Find the source map: the release's private map dir first (maps taken off
   // the public path at deploy), then the file's own reference / inline map.
   const privateMap = findPrivateSourceMap(frame.file);
-  const sourceMap = privateMap
-    ? ({ type: 'file', path: privateMap } as const)
-    : findSourceMap(frame.file);
-  let consumer: null | SourceMapConsumer | undefined;
-  let mapDir: string = dirname(frame.file);
+  const reference = privateMap ? { path: privateMap } : findSourceMap(frame.file, deadline);
+  let consumer: null | SourceMapConsumer = null;
+  let mapDir = dirname(frame.file);
 
-  if (sourceMap) {
-    if (sourceMap.type === 'inline') {
-      // Inline source map — create consumer directly from parsed data
-      try {
-        consumer = new SourceMapConsumer(sourceMap.data);
-      } catch {
-        consumer = null;
-      }
-    } else {
-      // External .map file — use cache
-      mapDir = dirname(sourceMap.path);
-      consumer = consumerCache.get(sourceMap.path);
-      if (consumer === undefined) {
-        try {
-          const raw = readFileSync(sourceMap.path, 'utf8');
-          consumer = new SourceMapConsumer(JSON.parse(raw));
-          consumerCache.set(sourceMap.path, consumer);
-        } catch {
-          consumerCache.set(sourceMap.path, null);
-          return null;
-        }
-      }
-    }
-  } else {
-    // Fallback: try <file>.map
-    const fallback = frame.file + '.map';
-    if (existsSync(fallback)) {
-      mapDir = dirname(fallback);
-      consumer = consumerCache.get(fallback);
-      if (consumer === undefined) {
-        try {
-          const raw = readFileSync(fallback, 'utf8');
-          consumer = new SourceMapConsumer(JSON.parse(raw));
-          consumerCache.set(fallback, consumer);
-        } catch {
-          consumerCache.set(fallback, null);
-          return null;
-        }
-      }
-    } else {
-      return null;
-    }
+  if (reference === 'inline') {
+    consumer = loadConsumer(frame.file, deadline, () => readInlineSourceMap(frame.file));
+  }
+  if (!consumer) {
+    // External .map file, or as a fallback <file>.map
+    const path = reference && reference !== 'inline' ? reference.path : frame.file + '.map';
+    if (!existsSync(path)) return null;
+    mapDir = dirname(path);
+    consumer = loadConsumer(path, deadline, () => JSON.parse(readFileSync(path, 'utf8')));
   }
   if (!consumer) return null;
 
@@ -257,6 +342,7 @@ function resolveFrame(
     // Try reading from disk using the cleaned source path
     const displayPath = resolveDisplayPath(cleanSource, mapDir);
     try {
+      if (statSync(displayPath).size > MAX_FILE_BYTES) return null;
       sourceContent = readFileSync(displayPath, 'utf8');
     } catch {
       return null;
@@ -287,7 +373,8 @@ function resolveFrame(
  *
  * For each frame, attempts to find and parse the corresponding .map file,
  * then replaces the minified location with the original source location.
- * Frames that can't be resolved are kept as-is.
+ * Frames that can't be resolved are kept as-is, and so are frames whose map is
+ * too large or could not be loaded in time. The next error finds more maps cached.
  *
  * Returns the resolved function name from the source map (if available)
  * so the caller can use it for fingerprinting.
@@ -301,15 +388,17 @@ export function resolveSourceMaps(
   }
 
   try {
-    const consumerCache = new Map<string, null | SourceMapConsumer>();
+    keepCacheAlive();
+    const deadline = performance.now() + LOAD_BUDGET_MS;
     const resolvedFrames: SourceContextFrame[] = [];
     let anyResolved = false;
     let resolvedTopFrame: null | TopFrame = null;
     let resolvedFunctionName: null | string = null;
 
-    for (const frame of sourceContext) {
+    for (const [i, frame] of sourceContext.entries()) {
       try {
-        const result = resolveFrame(frame, consumerCache);
+        // Frames beyond the limit are not sent
+        const result = i < TELEMETRY_MAX_SOURCE_FRAMES ? resolveFrame(frame, deadline) : null;
         if (result) {
           resolvedFrames.push(result.frame);
           anyResolved = true;

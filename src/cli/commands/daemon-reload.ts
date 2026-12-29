@@ -5,6 +5,7 @@ import { IPCMessageType } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
 import { restoreDaemon } from '../../ipc/restoreDaemon.js';
 import { type DaemonState, stopDaemon } from '../../ipc/stopDaemon.js';
+import { printable, printableMessage } from '../../sanitize.js';
 
 export const daemonReloadCommand = new Command('daemon-reload')
   .description('Reload the daemon to pick up new code')
@@ -33,11 +34,15 @@ export const daemonReloadCommand = new Command('daemon-reload')
         } else {
           console.log(chalk.green(`✓ Daemon reloaded, restored ${results.length} process(es):`));
           for (const info of results) {
-            console.log(`  - ${info.name} (${info.workers.length} worker(s))`);
+            console.log(`  - ${printable(info.name)} (${info.workers.length} worker(s))`);
           }
         }
       } else {
-        console.error(chalk.red(`✗ Daemon restarted but failed to restore: ${resResponse.error}`));
+        console.error(
+          chalk.red(
+            `✗ Daemon restarted but failed to restore: ${printableMessage(resResponse.error)}`
+          )
+        );
         process.exit(1);
       }
 
@@ -53,14 +58,18 @@ export const daemonReloadCommand = new Command('daemon-reload')
               )
             );
           } else {
-            console.error(chalk.red(`✗ Failed to restore MCP server: ${mcpResponse.error}`));
+            console.error(
+              chalk.red(`✗ Failed to restore MCP server: ${printableMessage(mcpResponse.error)}`)
+            );
           }
         } catch (err) {
-          console.error(chalk.red(`✗ MCP restore error: ${(err as Error).message}`));
+          console.error(
+            chalk.red(`✗ MCP restore error: ${printableMessage((err as Error).message)}`)
+          );
         }
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();

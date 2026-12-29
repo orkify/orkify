@@ -9,6 +9,7 @@ const EXAMPLE_DIR = join(ROOT, 'examples', 'nextjs-isr');
 const PORT = 4222;
 const APP_NAME = 'test-nextjs-isr';
 const WORKERS = 2;
+const REVALIDATE_SECRET = 'test-secret';
 
 /**
  * Helper to extract the rendered timestamp from the HTML response.
@@ -21,6 +22,7 @@ function extractTimestamp(html: string): null | string {
 
 describe('Next.js ISR Cache Handler (no cacheComponents)', () => {
   beforeAll(async () => {
+    process.env.REVALIDATE_SECRET = REVALIDATE_SECRET; // passed on by `orkify up`
     // Clean up stale processes from previous failed runs
     try {
       orkify(`delete ${APP_NAME}`);
@@ -94,8 +96,11 @@ describe('Next.js ISR Cache Handler (no cacheComponents)', () => {
     expect(tsBefore).toBeTruthy();
 
     // Invalidate via revalidatePath
-    const { status } = await httpGet(`http://localhost:${PORT}/api/revalidate?path=/isr`);
-    expect(status).toBe(200);
+    const revalidate = async (headers?: Record<string, string>) =>
+      (await fetch(`http://localhost:${PORT}/api/revalidate?path=/isr`, { headers })).status;
+    expect(await revalidate()).toBe(401);
+    expect(await revalidate({ 'x-revalidate-secret': 'wrong' })).toBe(401);
+    expect(await revalidate({ 'x-revalidate-secret': REVALIDATE_SECRET })).toBe(200);
 
     // Fresh content with a new timestamp, once the workers know about it
     await eventually(async () => {

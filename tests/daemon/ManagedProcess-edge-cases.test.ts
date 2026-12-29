@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessConfig } from '../../src/types/index.js';
-import { ExecMode } from '../../src/constants.js';
+import { ExecMode, STABLE_UPTIME } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
 import { appReady, eventually } from './wait-for.js';
 
@@ -399,6 +399,136 @@ describe('ManagedProcess edge cases', () => {
       // Prevent the handler from trying to restart during cleanup
       internal.isShuttingDown = true;
     }, 10000);
+  });
+
+  describe('restart count after a stable run', () => {
+    const HOUR = 60 * 60 * 1000;
+
+    /** A process whose restarts are only counted, not executed. */
+    function createCrashing(execMode: ProcessConfig['execMode'], overrides = {}) {
+      const container = new ManagedProcess(
+        0,
+        createConfig({ execMode, workerCount: 2, maxRestarts: 2, restartDelay: 1, ...overrides })
+      );
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const internal = container as any;
+      const gaveUp = vi.fn();
+      container.on('worker:maxRestarts', gaveUp);
+      const restart = vi.fn(async () => {});
+      internal.startFork = restart;
+      internal.startCluster = restart;
+
+      const crashAfter = (uptime: number) => {
+        const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
+        if (execMode === ExecMode.FORK) {
+          internal.forkCreatedAt = Date.now();
+          internal.setupForkHandlers(child);
+        } else {
+          internal.primaryCreatedAt = Date.now();
+          internal.setupClusterHandlers(child);
+        }
+        vi.advanceTimersByTime(uptime);
+        child.emit('exit', 1, null);
+        vi.advanceTimersByTime(15_000);
+      };
+      return { container, crashAfter, gaveUp, restart };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    describe.each([ExecMode.FORK, ExecMode.CLUSTER])('%s mode', (execMode) => {
+      it('crashes that are far apart do not add up', () => {
+        const { crashAfter, gaveUp, restart } = createCrashing(execMode);
+        for (let i = 0; i < 10; i++) crashAfter(HOUR);
+        expect(gaveUp).not.toHaveBeenCalled();
+        expect(restart).toHaveBeenCalledTimes(10);
+      });
+
+      it.each([10, 5000, STABLE_UPTIME - 1])(
+        'an app that keeps crashing after %i ms is given up',
+        (uptime) => {
+          const { crashAfter, gaveUp, restart } = createCrashing(execMode);
+          for (let i = 0; i < 3; i++) crashAfter(uptime);
+          expect(restart).toHaveBeenCalledTimes(2);
+          expect(gaveUp).toHaveBeenCalledOnce();
+        }
+      );
+
+      it('a longer minUptime delays the reset', () => {
+        const { crashAfter, gaveUp } = createCrashing(execMode, { minUptime: 2 * HOUR });
+        for (let i = 0; i < 3; i++) crashAfter(HOUR);
+        expect(gaveUp).toHaveBeenCalledOnce();
+      });
+
+      it('maxRestarts 0 never restarts', () => {
+        const { crashAfter, gaveUp, restart } = createCrashing(execMode, { maxRestarts: 0 });
+        crashAfter(HOUR);
+        expect(restart).not.toHaveBeenCalled();
+        expect(gaveUp).toHaveBeenCalledOnce();
+      });
+    });
+
+    it('still shows all restarts of the process', () => {
+      const { container, crashAfter } = createCrashing(ExecMode.FORK);
+      for (let i = 0; i < 5; i++) crashAfter(HOUR);
+      expect(container.getInfo().workers[0].restarts).toBe(5);
+    });
+  });
+
+  describe('isServing', () => {
+    it('fork mode: only while the process that reported its port is up', async () => {
+      const container = new ManagedProcess(0, createConfig({ restartDelay: 60_000 }));
+      expect(container.isServing()).toBe(false);
+      await container.start();
+      await eventually(() => expect(container.getInfo().port).toBeGreaterThan(0));
+      expect(container.isServing()).toBe(true);
+
+      // Down until the restart delay is over
+      process.kill(container.getInfo().pid as number, 'SIGKILL');
+      await eventually(() => expect(container.isServing()).toBe(false));
+      expect(container.isRunning()).toBe(true);
+
+      await container.stop();
+      expect(container.isServing()).toBe(false);
+    });
+
+    it('fork mode: an app that never reports a port is served while it runs', async () => {
+      writeFileSync(join(tempDir, 'wrapper.js'), 'setInterval(() => {}, 1000);');
+      const container = new ManagedProcess(
+        0,
+        createConfig({ script: join(tempDir, 'wrapper.js'), port: 3000 })
+      );
+      await container.start();
+      expect(container.isServing()).toBe(true);
+      await container.stop();
+    });
+
+    it('cluster mode: while a worker is ready', () => {
+      const container = new ManagedProcess(
+        0,
+        createConfig({ workerCount: 2, execMode: ExecMode.CLUSTER })
+      );
+      const primary = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const internal = container as any;
+      internal.clusterPrimary = primary;
+      internal.setupClusterHandlers(primary);
+
+      const address = { port: 3000 };
+      primary.emit('message', { type: 'worker:online', workerId: 0, pid: 1 });
+      primary.emit('message', { type: 'worker:listening', workerId: 0, address });
+      expect(container.isServing()).toBe(true);
+      primary.emit('message', { type: 'worker:exit', workerId: 0, pid: 1, code: 1 });
+      expect(container.isServing()).toBe(false);
+    });
   });
 
   describe('waitForPrimaryReady timeout behavior', () => {

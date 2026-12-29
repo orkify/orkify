@@ -3,7 +3,6 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
-  mkdirSync,
   openSync,
   readdirSync,
   renameSync,
@@ -16,6 +15,12 @@ import { readdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
+
+async function compress(path: string, gzPath: string): Promise<void> {
+  const output = createWriteStream(gzPath, { mode: PRIVATE_FILE_MODE });
+  await pipeline(createReadStream(path), createGzip(), output);
+}
 
 export class RotatingWriter {
   /**
@@ -44,7 +49,7 @@ export class RotatingWriter {
     this.maxAge = maxAge;
 
     // Ensure parent directory exists (handles restarts after dir deletion)
-    mkdirSync(dirname(filePath), { recursive: true });
+    mkdirPrivate(dirname(filePath));
 
     // Seed bytesWritten from existing file
     try {
@@ -57,7 +62,7 @@ export class RotatingWriter {
     this.cachedDateAt = Date.now();
     this.lastRotationDate = this.cachedDateString;
     // Open file descriptor in append mode (creates file if it doesn't exist)
-    this.fd = openSync(filePath, 'a');
+    this.fd = openSync(filePath, 'a', PRIVATE_FILE_MODE);
   }
 
   write(data: string): void {
@@ -83,8 +88,8 @@ export class RotatingWriter {
   /** The open descriptor; opens the file if needed (e.g. after a failed rotation). */
   private open(): number {
     if (this.fd === null) {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      this.fd = openSync(this.filePath, 'a');
+      mkdirPrivate(dirname(this.filePath));
+      this.fd = openSync(this.filePath, 'a', PRIVATE_FILE_MODE);
     }
     return this.fd;
   }
@@ -140,7 +145,7 @@ export class RotatingWriter {
     if (existsSync(uncompressedPath)) {
       const gzPath = `${uncompressedPath}.gz`;
       try {
-        await pipeline(createReadStream(uncompressedPath), createGzip(), createWriteStream(gzPath));
+        await compress(uncompressedPath, gzPath);
         unlinkSync(uncompressedPath);
       } catch (err) {
         console.error(`Log compression error (${uncompressedPath}):`, (err as Error).message);
@@ -162,7 +167,7 @@ export class RotatingWriter {
         if (!existsSync(barePath)) continue;
         const bareGzPath = `${barePath}.gz`;
         try {
-          await pipeline(createReadStream(barePath), createGzip(), createWriteStream(bareGzPath));
+          await compress(barePath, bareGzPath);
           await unlink(barePath);
         } catch {
           // If compression fails, delete the bare file to prevent infinite retries

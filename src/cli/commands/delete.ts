@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import type { ProcessInfo, TargetPayload } from '../../types/index.js';
 import { IPCMessageType } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { printable, printableMessage } from '../../sanitize.js';
 
 export const deleteCommand = new Command('delete')
   .alias('rm')
@@ -19,17 +20,17 @@ export const deleteCommand = new Command('delete')
       if (response.success) {
         const results = response.data as ProcessInfo[];
         for (const info of results) {
-          console.log(chalk.red(`✗ Process "${info.name}" deleted`));
+          console.log(chalk.red(`✗ Process "${printable(info.name)}" deleted`));
         }
         if (results.length === 0) {
           console.log(chalk.gray('No processes to delete'));
         }
       } else {
-        console.error(chalk.red(`✗ Failed to delete: ${response.error}`));
+        console.error(chalk.red(`✗ Failed to delete: ${printableMessage(response.error)}`));
         process.exit(1);
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();

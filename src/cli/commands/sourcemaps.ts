@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { resolve } from 'node:path';
 import { PRIVATE_SOURCEMAP_DIR, stashNextSourceMaps } from '../../deploy/sourcemaps.js';
+import { printableMessage } from '../../sanitize.js';
 
 export const sourcemapsCommand = new Command('sourcemaps')
   .description(
@@ -18,7 +19,7 @@ export const sourcemapsCommand = new Command('sourcemaps')
         console.log(chalk.green(`✓ Moved ${moved} source map(s) to ${PRIVATE_SOURCEMAP_DIR}`));
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     }
   });

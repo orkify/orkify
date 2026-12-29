@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 
+// Demo only: anyone who can reach this route can crash the workers. Do not copy it into
+// an app, and do not run it where others can reach it.
+
 // ---------------------------------------------------------------------------
 // Error templates — each produces a realistic-looking error with a proper
 // stack trace (same patterns as error-chaos example)

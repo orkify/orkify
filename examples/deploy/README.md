@@ -37,6 +37,8 @@ node server.mjs
 
 ### Chaos actions
 
+Demo only: anyone who can reach this route can crash the workers. Remove it before you expose the app to others, or use it as a template.
+
 ```bash
 # Uncaught exception (random error template)
 curl -X POST http://localhost:3050/api/chaos -H 'Content-Type: application/json' -d '{"action":"throw"}'

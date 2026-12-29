@@ -10,6 +10,7 @@ import {
   ProcessStatus,
 } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { printable, printableMessage } from '../../sanitize.js';
 import { parseCronSpecs, parseLogSize, parseMemorySize, parseWorkers, sleep } from '../parse.js';
 import { formatProcessTable } from './list.js';
 
@@ -134,7 +135,7 @@ export const upCommand = new Command('up')
 
       if (response.success) {
         const info = response.data as ProcessInfo;
-        console.log(chalk.green(`✓ Process "${info.name}" started`));
+        console.log(chalk.green(`✓ Process "${printable(info.name)}" started`));
         console.log(`  Mode: ${info.execMode} | Workers: ${info.workerCount}`);
         if (info.sticky) {
           console.log(`  Sticky sessions: enabled`);
@@ -142,11 +143,11 @@ export const upCommand = new Command('up')
 
         await waitForReady(info.name, info.workerCount);
       } else {
-        console.error(chalk.red(`✗ Failed to start: ${response.error}`));
+        console.error(chalk.red(`✗ Failed to start: ${printableMessage(response.error)}`));
         process.exit(1);
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -288,6 +288,26 @@ describe('deploy upload command', () => {
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining('Artifact confirmation failed: Failed to confirm artifact')
     );
+  });
+
+  it.each([
+    ['the request', [{ ok: false, status: 403, json: async () => ({ error: 'no' }) }]],
+    ['the storage', [UPLOAD_RESPONSE, { ok: false, status: 500, json: async () => ({}) }]],
+    [
+      'the confirmation',
+      [UPLOAD_RESPONSE, PUT_RESPONSE, { ok: false, status: 500, json: async () => ({}) }],
+    ],
+  ])('removes the artifact when %s fails', async (_step, responses) => {
+    for (const response of responses) fetchSpy.mockResolvedValueOnce(response);
+    await runUpload();
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(existsSync(tarPath)).toBe(false);
+  });
+
+  it('removes the artifact when the dashboard cannot be reached', async () => {
+    fetchSpy.mockRejectedValueOnce(new Error('fetch failed'));
+    await runUpload();
+    expect(existsSync(tarPath)).toBe(false);
   });
 
   it('succeeds and shows artifact info', async () => {

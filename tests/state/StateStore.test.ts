@@ -1,6 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse, stringify } from 'yaml';
 import type { McpStartPayload, ProcessConfig } from '../../src/types/index.js';
@@ -213,6 +221,23 @@ describe('StateStore', () => {
       const state = await store.loadFull();
       expect(typeof state.processes[0].env.PORT).toBe('string');
     });
+  });
+
+  it.skipIf(process.platform === 'win32')('only the owner can read a snapshot', async () => {
+    const newDir = join(dirname(stateFile), 'new-dir');
+    const inNewDir = new StateStore(join(newDir, 'snapshot.yml'));
+    await inNewDir.save([createTestConfig('app')]);
+    expect(statSync(newDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(newDir, 'snapshot.yml')).mode & 0o777).toBe(0o600);
+
+    // Files from an older version, and one left behind by a crash while writing
+    for (const file of [stateFile, `${stateFile}.tmp`]) {
+      writeFileSync(file, 'old');
+      chmodSync(file, 0o644);
+    }
+    await store.save([createTestConfig('app')]);
+    expect(statSync(stateFile).mode & 0o777).toBe(0o600);
+    expect(await store.load()).toHaveLength(1);
   });
 
   describe('exists', () => {

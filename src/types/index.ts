@@ -92,7 +92,7 @@ export interface IPCRequest extends IPCMessage {
     | RestorePayload
     | SnapPayload
     | TargetPayload
-    | TelemetryConfig
+    | TelemetryConfigPayload
     | UpPayload;
 }
 
@@ -159,6 +159,8 @@ export interface DeployRestorePayload {
   artifactId: string;
   sizeBytes: number;
   deployConfig: DeploySettings;
+  /** The artifact is the last one deployed with success on this host, not just an upload. */
+  lastDeployed?: boolean;
 }
 
 export interface SavedState {
@@ -346,6 +348,8 @@ export interface DeploySettings {
    * `.next/static`. By default the deploy moves them to `.orkify/sourcemaps/`.
    */
   publicSourceMaps?: boolean;
+  /** Patterns of credential-like files to ship although they are left out by default. */
+  include?: string[];
 }
 
 /** @deprecated Use DeploySettings instead */
@@ -416,6 +420,11 @@ export interface TelemetryPayload {
 export interface TelemetryConfig {
   apiKey: string;
   apiHost: string;
+}
+
+export interface TelemetryConfigPayload extends TelemetryConfig {
+  /** ORKIFY_SOURCE_CONTEXT of the caller, if set. */
+  sourceContext?: string;
 }
 
 // Alert types

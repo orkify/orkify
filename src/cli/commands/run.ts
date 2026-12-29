@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { Command, Option } from 'commander';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import type { McpStartPayload, ProcessInfo, UpPayload } from '../../types/index.js';
 import {
   DEFAULT_LOG_MAX_AGE,
@@ -9,6 +9,7 @@ import {
   MCP_DEFAULT_PORT,
 } from '../../constants.js';
 import { type DaemonContext, startDaemon } from '../../daemon/startDaemon.js';
+import { printable, printableMessage } from '../../sanitize.js';
 import { parseCronSpecs, parseLogSize, parseMemorySize, parseWorkers } from '../parse.js';
 
 /**
@@ -66,13 +67,7 @@ export const runCommand = new Command('run')
     const cwd = options.cwd || process.cwd();
     const scriptPath = resolve(cwd, script);
     const workerCount = parseWorkers(options.workers);
-    const name =
-      options.name ||
-      script
-        .split('/')
-        .pop()
-        ?.replace(/\.[^.]+$/, '') ||
-      'app';
+    const name = options.name || basename(script).replace(/\.[^.]+$/, '') || 'app';
     const silent = options.silent || false;
 
     // Start daemon stack in-process (foreground mode).
@@ -96,7 +91,9 @@ export const runCommand = new Command('run')
     try {
       await ctx.startServer();
     } catch (err) {
-      console.error(chalk.red(`✗ Failed to start IPC server: ${(err as Error).message}`));
+      console.error(
+        chalk.red(`✗ Failed to start IPC server: ${printableMessage((err as Error).message)}`)
+      );
       ctx.cleanup();
       process.exit(1);
     }
@@ -117,7 +114,11 @@ export const runCommand = new Command('run')
           );
         }
       } catch (err) {
-        console.error(chalk.yellow(`[orkify] MCP HTTP server failed: ${(err as Error).message}`));
+        console.error(
+          chalk.yellow(
+            `[orkify] MCP HTTP server failed: ${printableMessage((err as Error).message)}`
+          )
+        );
       }
     }
 
@@ -156,7 +157,9 @@ export const runCommand = new Command('run')
     try {
       info = await ctx.orchestrator.up(payload);
     } catch (err) {
-      console.error(chalk.red(`✗ Failed to start process: ${(err as Error).message}`));
+      console.error(
+        chalk.red(`✗ Failed to start process: ${printableMessage((err as Error).message)}`)
+      );
       await ctx.gracefulShutdown();
       process.exit(1);
     }
@@ -167,7 +170,7 @@ export const runCommand = new Command('run')
     }
 
     if (!silent) {
-      console.log(chalk.cyan(`[orkify] Starting ${info.name} in foreground mode`));
+      console.log(chalk.cyan(`[orkify] Starting ${printable(info.name)} in foreground mode`));
       if (workerCount > 1) {
         console.log(chalk.cyan(`[orkify] Cluster mode: ${workerCount} workers`));
       }

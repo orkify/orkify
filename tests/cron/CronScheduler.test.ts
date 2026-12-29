@@ -91,7 +91,11 @@ describe('validateCronPath', () => {
 
 describe('CronScheduler', () => {
   let scheduler: CronScheduler;
-  let mockOrchestrator: { list: ReturnType<typeof vi.fn>; getCronSecret: ReturnType<typeof vi.fn> };
+  let mockOrchestrator: {
+    list: ReturnType<typeof vi.fn>;
+    getCronSecret: ReturnType<typeof vi.fn>;
+    isServing: ReturnType<typeof vi.fn>;
+  };
   let mockFetch: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -100,9 +104,10 @@ describe('CronScheduler', () => {
     mockOrchestrator = {
       list: vi.fn().mockReturnValue([]),
       getCronSecret: vi.fn().mockReturnValue(undefined),
+      isServing: vi.fn().mockReturnValue(true),
     };
 
-    // Cast through unknown — CronScheduler only accesses list() and getCronSecret()
+    // Cast through unknown — CronScheduler only accesses these methods
     scheduler = new CronScheduler(
       mockOrchestrator as unknown as ConstructorParameters<typeof CronScheduler>[0]
     );
@@ -195,6 +200,21 @@ describe('CronScheduler', () => {
       expect(mockFetch).not.toHaveBeenCalled();
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('no port'));
       logSpy.mockRestore();
+    });
+
+    it('sends nothing while the process is down, and resumes when it is back', async () => {
+      mockOrchestrator.list.mockReturnValue([{ name: 'web', port: 3000 }] as ProcessInfo[]);
+      mockOrchestrator.getCronSecret.mockReturnValue('s3cret');
+      mockOrchestrator.isServing.mockReturnValue(false);
+
+      scheduler.register('web', [{ schedule: '* * * * *', path: '/ping' }]);
+
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      mockOrchestrator.isServing.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(mockFetch).toHaveBeenCalled();
     });
 
     it('handles fetch error gracefully', async () => {

@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   createReadStream,
@@ -10,11 +10,10 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import type { DeployLocalPayload } from '../../types/index.js';
+import { join, relative, resolve } from 'node:path';
+import type { DeployLocalPayload, DeploySettings } from '../../types/index.js';
 import {
   IPC_DEPLOY_TIMEOUT,
   IPCMessageType,
@@ -31,6 +30,7 @@ import {
 import { parseEnvFile } from '../../deploy/env.js';
 import { createTarball } from '../../deploy/tarball.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { printable, printableLog, printableMessage } from '../../sanitize.js';
 
 export const deployCommand = new Command('deploy').description('Deployment commands');
 
@@ -57,7 +57,7 @@ deployCommand
       }
 
       if (!existsSync(resolve(projectDir, 'package.json'))) {
-        console.error(chalk.red('✗ No package.json found in ' + projectDir));
+        console.error(chalk.red('✗ No package.json found in ' + printable(projectDir)));
         process.exit(1);
       }
 
@@ -87,103 +87,106 @@ deployCommand
       // 2. Bump patch version if requested
       if (options.npmVersionPatch) {
         const current = (readPackageJson(projectDir).version as string) || '0.0.0';
+        // A shell, because npm is a .cmd file on Windows. The command is constant.
         execSync('npm version patch --no-git-tag-version', { cwd: projectDir, stdio: 'pipe' });
         const bumped = (readPackageJson(projectDir).version as string) || current;
-        console.log(chalk.dim(`  version: ${current} → ${bumped}`));
+        console.log(chalk.dim(`  version: ${printable(current)} → ${printable(bumped)}`));
       }
 
       // 3. Collect git metadata
       const gitMeta = collectGitMetadata(projectDir);
       if (gitMeta.gitSha) {
         console.log(
-          chalk.dim(`  git: ${gitMeta.gitBranch ?? 'detached'} ${gitMeta.gitSha.slice(0, 7)}`)
+          chalk.dim(
+            `  git: ${printable(gitMeta.gitBranch ?? 'detached')} ${gitMeta.gitSha.slice(0, 7)}`
+          )
         );
       }
 
       // 4. Create tarball
       const excludeSourceMaps = options.sourcemaps === false || config.deploy?.sourcemaps === false;
       console.log('Creating artifact...');
-      const tarPath = await createTarball(projectDir, { excludeSourceMaps });
-      const tarStat = statSync(tarPath);
-      const sizeStr = formatSize(tarStat.size);
-      console.log(chalk.dim(`  ${sizeStr}`));
+      const tarPath = await packProject(projectDir, config.deploy, excludeSourceMaps);
+      try {
+        const tarStat = statSync(tarPath);
+        const sizeStr = formatSize(tarStat.size);
+        console.log(chalk.dim(`  ${sizeStr}`));
 
-      // 5. Compute SHA-256
-      const sha256 = await computeSha256(tarPath);
+        // 5. Compute SHA-256
+        const sha256 = await computeSha256(tarPath);
 
-      // 6. Request upload URL
-      console.log('Uploading...');
-      const pkg = readPackageJson(projectDir);
-      const uploadResp = await fetch(`${apiHost}/api/v1/deploy/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          sha256,
-          sizeBytes: tarStat.size,
-          filename: `${(pkg.name as string) || 'artifact'}.tar.gz`,
-          gitSha: gitMeta.gitSha,
-          gitBranch: gitMeta.gitBranch,
-          gitAuthor: gitMeta.gitAuthor,
-          gitMessage: gitMeta.gitMessage,
-          deployConfig: config.deploy,
-        }),
-      });
+        // 6. Request upload URL
+        console.log('Uploading...');
+        const pkg = readPackageJson(projectDir);
+        const uploadResp = await fetch(`${apiHost}/api/v1/deploy/upload`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            sha256,
+            sizeBytes: tarStat.size,
+            filename: `${(pkg.name as string) || 'artifact'}.tar.gz`,
+            gitSha: gitMeta.gitSha,
+            gitBranch: gitMeta.gitBranch,
+            gitAuthor: gitMeta.gitAuthor,
+            gitMessage: gitMeta.gitMessage,
+            deployConfig: config.deploy,
+          }),
+        });
 
-      if (!uploadResp.ok) {
-        const msg = await parseErrorBody(uploadResp);
-        console.error(chalk.red(`✗ Artifact upload failed: ${msg}`));
-        process.exit(1);
+        if (!uploadResp.ok) {
+          const msg = await parseErrorBody(uploadResp);
+          throw new Error(`Artifact upload failed: ${msg}`);
+        }
+
+        const { artifactId, uploadUrl, version } = (await uploadResp.json()) as {
+          artifactId: string;
+          uploadUrl: string;
+          version: number;
+        };
+
+        // 7. Upload tarball to pre-signed URL
+        const tarBuffer = readFileSync(tarPath);
+        const putResp = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/gzip',
+            'Content-Length': String(tarStat.size),
+          },
+          body: tarBuffer,
+        });
+
+        if (!putResp.ok) {
+          const msg = await parseErrorBody(putResp);
+          throw new Error(`Artifact storage failed: ${msg}`);
+        }
+
+        // 8. Confirm upload
+        const confirmResp = await fetch(`${apiHost}/api/v1/deploy/upload/${artifactId}/confirm`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+        });
+
+        if (!confirmResp.ok) {
+          const msg = await parseErrorBody(confirmResp);
+          throw new Error(`Artifact confirmation failed: ${msg}`);
+        }
+
+        console.log(
+          chalk.green(
+            `✓ Artifact v${printable(version)} uploaded (${sizeStr}, ${sha256.slice(0, 12)}...)`
+          )
+        );
+      } finally {
+        rmSync(tarPath, { force: true });
       }
-
-      const { artifactId, uploadUrl, version } = (await uploadResp.json()) as {
-        artifactId: string;
-        uploadUrl: string;
-        version: number;
-      };
-
-      // 7. Upload tarball to pre-signed URL
-      const tarBuffer = readFileSync(tarPath);
-      const putResp = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/gzip',
-          'Content-Length': String(tarStat.size),
-        },
-        body: tarBuffer,
-      });
-
-      if (!putResp.ok) {
-        const msg = await parseErrorBody(putResp);
-        console.error(chalk.red(`✗ Artifact storage failed: ${msg}`));
-        process.exit(1);
-      }
-
-      // 8. Confirm upload
-      const confirmResp = await fetch(`${apiHost}/api/v1/deploy/upload/${artifactId}/confirm`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-      });
-
-      if (!confirmResp.ok) {
-        const msg = await parseErrorBody(confirmResp);
-        console.error(chalk.red(`✗ Artifact confirmation failed: ${msg}`));
-        process.exit(1);
-      }
-
-      // 9. Clean up tarball
-      unlinkSync(tarPath);
-
-      console.log(
-        chalk.green(`✓ Artifact v${version} uploaded (${sizeStr}, ${sha256.slice(0, 12)}...)`)
-      );
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     }
   });
@@ -219,7 +222,7 @@ deployCommand
 
         const excludeMaps = options.sourcemaps === false || config?.deploy?.sourcemaps === false;
         console.log('Creating artifact...');
-        const tarPath = await createTarball(projectDir, { excludeSourceMaps: excludeMaps });
+        const tarPath = await packProject(projectDir, config?.deploy, excludeMaps);
 
         let finalPath = tarPath;
         if (options.output) {
@@ -232,11 +235,11 @@ deployCommand
 
         console.log(
           chalk.green(
-            `✓ Created: ${finalPath} (${formatSize(tarStat.size)}, sha256: ${sha256.slice(0, 12)}...)`
+            `✓ Created: ${printable(finalPath)} (${formatSize(tarStat.size)}, sha256: ${sha256.slice(0, 12)}...)`
           )
         );
       } catch (err) {
-        console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+        console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
         process.exit(1);
       }
     }
@@ -251,14 +254,14 @@ deployCommand
       const tarballPath = resolve(tarball);
 
       if (!existsSync(tarballPath)) {
-        console.error(chalk.red(`✗ Tarball not found: ${tarballPath}`));
+        console.error(chalk.red(`✗ Tarball not found: ${printable(tarballPath)}`));
         process.exit(1);
       }
 
       // Extract orkify.yml from tarball to read deploy config
       const tmpDir = mkdtempSync(join(tmpdir(), 'orkify-local-'));
       try {
-        execSync(`tar xzf "${tarballPath}" -C "${tmpDir}" ${ORKIFY_CONFIG_FILE}`, {
+        execFileSync('tar', ['xzf', tarballPath, '-C', tmpDir, ORKIFY_CONFIG_FILE], {
           stdio: 'pipe',
         });
       } catch {
@@ -282,13 +285,13 @@ deployCommand
       if (options.envFile) {
         const envPath = resolve(options.envFile);
         if (!existsSync(envPath)) {
-          console.error(chalk.red(`✗ Env file not found: ${envPath}`));
+          console.error(chalk.red(`✗ Env file not found: ${printable(envPath)}`));
           process.exit(1);
         }
         env = parseEnvFile(readFileSync(envPath, 'utf-8'));
       }
 
-      console.log(`Deploying ${tarballPath}...`);
+      console.log(`Deploying ${printable(tarballPath)}...`);
 
       const payload: DeployLocalPayload = {
         tarballPath,
@@ -301,8 +304,8 @@ deployCommand
         payload as never,
         (data) => {
           const { phase, output } = data as { output?: string; phase?: string };
-          if (phase) console.log(chalk.dim(`  → ${phase}`));
-          else if (output) console.log(chalk.dim(`    ${output}`));
+          if (phase) console.log(chalk.dim(`  → ${printable(phase)}`));
+          else if (output) console.log(chalk.dim(`    ${printableLog(output)}`));
         },
         IPC_DEPLOY_TIMEOUT
       );
@@ -310,16 +313,38 @@ deployCommand
       if (response.success) {
         console.log(chalk.green('✓ Deploy complete'));
       } else {
-        console.error(chalk.red(`✗ Deploy failed: ${response.error}`));
+        console.error(chalk.red(`✗ Deploy failed: ${printableMessage(response.error)}`));
         process.exit(1);
       }
     } catch (err) {
-      console.error(chalk.red(`✗ Error: ${(err as Error).message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();
     }
   });
+
+/** Create the artifact and say which files were left out of it. */
+async function packProject(
+  projectDir: string,
+  deploy: DeploySettings | undefined,
+  excludeSourceMaps: boolean
+): Promise<string> {
+  const excluded: string[] = [];
+  const tarPath = await createTarball(projectDir, {
+    excludeSourceMaps,
+    include: deploy?.include,
+    onExclude: (file) => excluded.push(relative(projectDir, file)),
+  });
+  if (excluded.length > 0) {
+    console.log(chalk.yellow('  Left out, because these files can hold credentials:'));
+    for (const file of excluded) console.log(chalk.yellow(`    ${printable(file)}`));
+    console.log(
+      chalk.yellow(`  To ship one anyway, add it to deploy.include in ${ORKIFY_CONFIG_FILE}`)
+    );
+  }
+  return tarPath;
+}
 
 export async function parseErrorBody(resp: Response): Promise<string> {
   try {

@@ -1044,7 +1044,7 @@ describe('MCP HTTP CORS', () => {
       expect(res.headers.get('access-control-allow-origin')).toBe('https://app2.com');
     });
 
-    it('omits ACAO header for non-matching origin', async () => {
+    it('refuses a non-matching origin', async () => {
       const res = await fetch(`http://127.0.0.1:${corsPort}/mcp`, {
         method: 'POST',
         headers: {
@@ -1065,7 +1065,7 @@ describe('MCP HTTP CORS', () => {
         }),
       });
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(403);
       expect(res.headers.get('access-control-allow-origin')).toBeNull();
     });
 
@@ -1084,7 +1084,7 @@ describe('MCP HTTP CORS', () => {
       expect(res.headers.get('access-control-max-age')).toBe('86400');
     });
 
-    it('OPTIONS preflight with non-matching origin returns 204 without ACAO', async () => {
+    it('OPTIONS preflight with non-matching origin is refused without ACAO', async () => {
       const res = await fetch(`http://127.0.0.1:${corsPort}/mcp`, {
         method: 'OPTIONS',
         headers: {
@@ -1093,7 +1093,7 @@ describe('MCP HTTP CORS', () => {
         },
       });
 
-      expect(res.status).toBe(204);
+      expect(res.status).toBe(403);
       expect(res.headers.get('access-control-allow-origin')).toBeNull();
     });
   });

@@ -181,7 +181,12 @@ export class CachePrimary {
    */
   private applyConfig(config: CacheConfig, allWorkers: Map<number, WorkerState>): void {
     if (config.maxCounters !== undefined) this.store.setMaxCounters(config.maxCounters);
-    if (!config.fileBacked || this.fileBacked) return;
+    if (!config.fileBacked) return;
+    if (this.fileBacked) {
+      // A worker of a new release can bring new limits
+      (this.store as CacheFileStore).setDiskLimits(config);
+      return;
+    }
 
     const snapshot = this.store.serialize();
     const newStore = new CacheFileStore(this.processName, config);

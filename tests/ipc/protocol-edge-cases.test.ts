@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { createMessageParser } from '../../src/ipc/protocol.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createMessageParser,
+  MAX_MESSAGE_LENGTH,
+  MESSAGE_TOO_LONG,
+} from '../../src/ipc/protocol.js';
 
 describe('IPC Protocol edge cases', () => {
   describe('unbounded buffer growth', () => {
@@ -56,6 +60,48 @@ describe('IPC Protocol edge cases', () => {
       expect(messages).toHaveLength(1);
       expect(messages[0]).toEqual({ type: 'ping', id: '1' });
     });
+  });
+
+  it('rejects a line that is too long also when it is complete', () => {
+    const parser = createMessageParser();
+    const line = JSON.stringify({ type: 'ping', id: '1', payload: 'x'.repeat(MAX_MESSAGE_LENGTH) });
+    expect(() => parser(Buffer.from(`${line}\n`))).toThrow(MESSAGE_TOO_LONG);
+  });
+
+  it('counts the length per line, not per connection', () => {
+    const parser = createMessageParser();
+    const line = Buffer.from(
+      `${JSON.stringify({ type: 'ping', id: '1', payload: 'x'.repeat(MAX_MESSAGE_LENGTH / 2) })}\n`
+    );
+    for (let i = 0; i < 4; i++) expect(parser(line)).toHaveLength(1);
+  });
+
+  it('skips lines that are JSON but not a message', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const parser = createMessageParser();
+    const invalid = [
+      'null',
+      '1',
+      '"secret-text"',
+      '[]',
+      '{}',
+      '{"type":"ping"}',
+      '{"type":1,"id":"1"}',
+    ];
+    const messages = parser(Buffer.from(`${invalid.join('\n')}\n{"type":"ping","id":"1"}\n`));
+
+    expect(messages).toEqual([{ type: 'ping', id: '1' }]);
+    expect(errorSpy).toHaveBeenCalledTimes(invalid.length);
+    // Messages can contain environment variables
+    expect(errorSpy.mock.calls.flat().join()).not.toContain('secret-text');
+    errorSpy.mockRestore();
+  });
+
+  it('keeps characters intact that are split between two chunks', () => {
+    const parser = createMessageParser();
+    const data = Buffer.from('{"type":"ping","id":"ü€😀"}\n');
+    const messages = [...data].flatMap((byte) => parser(Buffer.from([byte])));
+    expect(messages).toEqual([{ type: 'ping', id: 'ü€😀' }]);
   });
 
   describe('malformed JSON resilience', () => {

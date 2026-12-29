@@ -2,6 +2,7 @@ import { existsSync, unlinkSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import type { IPCRequest, IPCResponse } from '../types/index.js';
 import { IPCMessageType, SOCKET_PATH } from '../constants.js';
+import { withPrivateUmask } from '../private-files.js';
 import { createMessageParser, createResponse, serialize } from './protocol.js';
 
 export type RequestHandler = (
@@ -9,25 +10,47 @@ export type RequestHandler = (
   client: ClientConnection
 ) => IPCResponse | Promise<IPCResponse>;
 
+/** How long a rejected client may take to read the error and close the connection. */
+const REJECT_TIMEOUT = 5000;
+
 export class ClientConnection {
   private socket: Socket;
   private messageParser = createMessageParser();
+  private rejected = false;
 
   constructor(socket: Socket) {
     this.socket = socket;
   }
 
   send(message: IPCResponse): void {
-    if (!this.socket.destroyed) {
+    if (this.socket.writable) {
       this.socket.write(serialize(message));
     }
   }
 
-  onData(handler: (messages: IPCRequest[]) => void): void {
+  onData(handler: (messages: IPCRequest[]) => Promise<void>): void {
     this.socket.on('data', (chunk) => {
-      const messages = this.messageParser(chunk);
-      handler(messages as IPCRequest[]);
+      if (this.rejected) return;
+      let messages: IPCRequest[];
+      try {
+        messages = this.messageParser(chunk) as IPCRequest[];
+      } catch (err) {
+        this.reject((err as Error).message);
+        return;
+      }
+      handler(messages).catch((err: Error) => {
+        console.error('Failed to handle an IPC message:', err.message);
+      });
     });
+  }
+
+  /** Report an error that belongs to no request, then close. What still arrives is discarded. */
+  private reject(error: string): void {
+    this.rejected = true;
+    console.error('Client rejected:', error);
+    this.send(createResponse('', false, undefined, error));
+    this.socket.end();
+    setTimeout(() => this.socket.destroy(), REJECT_TIMEOUT).unref();
   }
 
   onClose(handler: () => void): void {
@@ -111,7 +134,7 @@ export class DaemonServer {
     }
 
     return new Promise((resolve, reject) => {
-      this.server = createServer((socket) => {
+      const server = createServer((socket) => {
         const client = new ClientConnection(socket);
         this.clients.add(client);
 
@@ -134,12 +157,17 @@ export class DaemonServer {
         });
       });
 
-      this.server.on('error', (err) => {
+      this.server = server;
+
+      server.on('error', (err) => {
         reject(err);
       });
 
-      this.server.listen(SOCKET_PATH, () => {
-        resolve();
+      // Whoever can open the socket controls the daemon
+      withPrivateUmask(() => {
+        server.listen(SOCKET_PATH, () => {
+          resolve();
+        });
       });
     });
   }

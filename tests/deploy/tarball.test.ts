@@ -1,6 +1,14 @@
-import { createReadStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { extract } from 'tar-stream';
@@ -346,6 +354,108 @@ describe('tarball', () => {
       // No .file-deps/ directory
       const fileDepsEntries = [...entries.keys()].filter((k) => k.startsWith('.file-deps/'));
       expect(fileDepsEntries).toHaveLength(0);
+    });
+
+    describe('credential files', () => {
+      const PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n';
+
+      async function packFiles(files: Record<string, Buffer | string>, include?: string[]) {
+        const { createTarball } = await import('../../src/deploy/tarball.js');
+        const projectDir = join(tempDir, 'app');
+        mkdirSync(join(projectDir, 'certs'), { recursive: true });
+        for (const [name, content] of Object.entries(files)) {
+          writeFileSync(join(projectDir, name), content);
+        }
+        const excluded: string[] = [];
+        const tarPath = await createTarball(projectDir, {
+          include,
+          onExclude: (file) => excluded.push(basename(file)),
+        });
+        const packed = [...(await extractTarball(tarPath)).keys()].sort();
+        return { excluded: excluded.sort(), packed, tarPath };
+      }
+
+      it('leaves them out and reports each one', async () => {
+        const names = [
+          '.env',
+          '.env.development',
+          '.env.production',
+          '.env.production.local',
+          '.env.test',
+          '.git-credentials',
+          '.netrc',
+          'id_ed25519',
+          'store.p12',
+        ];
+        const files = Object.fromEntries(names.map((name) => [name, 'x']));
+        const { excluded, packed } = await packFiles({ ...files, 'app.js': 'x' });
+        expect(packed).toEqual(['app.js']);
+        expect(excluded).toEqual([...names].sort());
+      });
+
+      it('leaves out private keys but ships certificates and public keys', async () => {
+        const { excluded, packed } = await packFiles({
+          'certs/ca.pem': '-----BEGIN CERTIFICATE-----\nx',
+          'certs/jwt-public.key': '-----BEGIN PUBLIC KEY-----\nx',
+          'certs/server.key': PRIVATE_KEY,
+          'certs/server.pem': PRIVATE_KEY,
+          'certs/binary.key': Buffer.from([0x30, 0x82, 0x01]),
+        });
+        expect(packed).toEqual(['certs/ca.pem', 'certs/jwt-public.key']);
+        expect(excluded).toEqual(['binary.key', 'server.key', 'server.pem']);
+      });
+
+      it.each([
+        ['.npmrc', '//registry.npmjs.org/:_authToken=npm_abc'],
+        ['.npmrc', 'legacy-peer-deps=true\n_auth = "YWJj"'],
+        ['.yarnrc', '"//registry.npmjs.org/:_authToken" abc'],
+        ['.yarnrc.yml', 'npmScopes:\n  a:\n    npmAuthToken: "abc"'],
+      ])('leaves out %s with a token in it', async (name, content) => {
+        expect((await packFiles({ [name]: content })).excluded).toEqual([name]);
+      });
+
+      it.each([
+        ['.npmrc', '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n@a:registry=https://a.test/'],
+        ['.npmrc', '# _authToken=abc\nlegacy-peer-deps=true'],
+        ['.yarnrc.yml', 'npmAuthToken: "${NPM_TOKEN}"\nnodeLinker: node-modules'],
+        ['.env.example', 'DB_URL='],
+      ])('ships %s without a token in it', async (name, content) => {
+        expect((await packFiles({ [name]: content })).packed).toEqual([name]);
+      });
+
+      it('ships what deploy.include names', async () => {
+        const { excluded, packed } = await packFiles({ '.env.production': 'A=1', '.env': 'B=1' }, [
+          '.env.production',
+        ]);
+        expect(packed).toEqual(['.env.production']);
+        expect(excluded).toEqual(['.env']);
+      });
+
+      it('leaves them out of bundled file: dependencies', async () => {
+        const dep = join(tempDir, 'dep');
+        mkdirSync(dep);
+        writeFileSync(join(dep, 'package.json'), '{}');
+        writeFileSync(join(dep, '.env.test'), 'x');
+        const { excluded, packed } = await packFiles({
+          'package.json': JSON.stringify({ dependencies: { dep: `file:${dep}` } }),
+        });
+        expect(packed).toEqual(['.file-deps/dep/package.json', 'package.json']);
+        expect(excluded).toEqual(['.env.test']);
+      });
+
+      it.skipIf(process.platform === 'win32')('only the owner can read the artifact', async () => {
+        mkdirSync(join(orkifyHome, 'tmp'), { mode: 0o755 });
+        const { tarPath } = await packFiles({ 'app.js': 'x' });
+        expect(statSync(tarPath).mode & 0o777).toBe(0o600);
+        expect(statSync(join(orkifyHome, 'tmp')).mode & 0o777).toBe(0o700);
+      });
+
+      it('removes the unfinished artifact when packing fails', async () => {
+        await expect(
+          packFiles({ 'package.json': '{"dependencies":{"a":"file:./missing"}}' })
+        ).rejects.toThrow('does not exist');
+        expect(readdirSync(join(orkifyHome, 'tmp'))).toEqual([]);
+      });
     });
   });
 });

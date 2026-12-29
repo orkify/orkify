@@ -2,21 +2,22 @@ import { type FSWatcher, watch } from 'chokidar';
 import { type ChildProcess, fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pidusage from 'pidusage';
 import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
+import { childEnv } from '../child-env.js';
 import {
   CACHE_FLUSH_TIMEOUT,
   CLUSTER_STOP_MARGIN,
   ExecMode,
   LAUNCH_TIMEOUT,
-  LOGS_DIR,
   MEMORY_RESTART_COOLDOWN,
   METRICS_PROBE_IMPORT,
   ProcessStatus,
+  STABLE_UPTIME,
 } from '../constants.js';
+import { logFile } from '../log-files.js';
 import { RotatingWriter } from './RotatingWriter.js';
 import { isCrash } from './worker-exit.js';
 
@@ -80,7 +81,12 @@ export class ManagedProcess extends EventEmitter {
   private forkLaunchTimer: NodeJS.Timeout | null = null;
   private detectedPort: number | undefined;
   readonly cronSecret: string | undefined;
-  private primaryRestarts = 0;
+  private primaryCreatedAt = Date.now();
+  /**
+   * Restarts after crashes that count towards `maxRestarts`: since the last manual
+   * restart or stable run. `forkRestarts` counts all of them, for display.
+   */
+  private crashRestarts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private lastMemoryRestart = 0;
   private workerMemoryCooldowns = new Map<number, number>();
@@ -119,7 +125,7 @@ export class ManagedProcess extends EventEmitter {
   constructor(id: number, config: ProcessConfig) {
     super();
     this.id = id;
-    this.config = config;
+    this.config = { ...config, env: childEnv(config.env) };
     if (config.cron?.length) {
       this.cronSecret = randomBytes(32).toString('hex');
     }
@@ -127,12 +133,8 @@ export class ManagedProcess extends EventEmitter {
   }
 
   private setupLogStreams(): void {
-    if (!existsSync(LOGS_DIR)) {
-      mkdirSync(LOGS_DIR, { recursive: true });
-    }
-
-    const outPath = join(LOGS_DIR, `${this.config.name}.stdout.log`);
-    const errPath = join(LOGS_DIR, `${this.config.name}.stderr.log`);
+    const outPath = logFile(this.config.name, 'stdout');
+    const errPath = logFile(this.config.name, 'stderr');
 
     this.outWriter = new RotatingWriter(
       outPath,
@@ -168,8 +170,7 @@ export class ManagedProcess extends EventEmitter {
 
   private async startFork(): Promise<void> {
     const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
-      ...this.config.env,
+      ...childEnv({ ...process.env, ...this.config.env }),
       ORKIFY_PROCESS_ID: String(this.id),
       ORKIFY_WORKER_ID: '0',
       ORKIFY_PROCESS_NAME: this.config.name,
@@ -326,8 +327,9 @@ export class ManagedProcess extends EventEmitter {
 
         const uptime = Date.now() - this.forkCreatedAt;
         this.forkCrashes++;
+        this.forgetCrashesIfStable(uptime);
 
-        if (this.forkRestarts < this.config.maxRestarts) {
+        if (this.crashRestarts < this.config.maxRestarts) {
           if (uptime < this.config.minUptime) {
             const stderrContext = this.recentStderr.length
               ? `\n  Last stderr:\n    ${this.recentStderr.join('\n    ')}`
@@ -338,16 +340,12 @@ export class ManagedProcess extends EventEmitter {
           }
 
           this.forkRestarts++;
-          // Exponential backoff: delay * 2^(restarts-1), capped at 15s
-          const backoffDelay = Math.min(
-            this.config.restartDelay * Math.pow(2, this.forkRestarts - 1),
-            15000
-          );
+          this.crashRestarts++;
           this.restartTimer = setTimeout(() => {
             if (!this.isShuttingDown) {
               this.startFork().catch((err) => this.logRestartFailure(err));
             }
-          }, backoffDelay);
+          }, this.restartBackoff());
         } else {
           const stderrContext = this.recentStderr.length
             ? `\n  Last stderr:\n    ${this.recentStderr.join('\n    ')}`
@@ -387,6 +385,7 @@ export class ManagedProcess extends EventEmitter {
       windowsHide: true, // Hide subprocess console window on Windows
     } as Parameters<typeof fork>[2]);
 
+    this.primaryCreatedAt = Date.now();
     this.recentStderr = [];
     this.setupClusterHandlers(this.clusterPrimary);
 
@@ -397,8 +396,7 @@ export class ManagedProcess extends EventEmitter {
   /** Environment of the cluster primary, which its workers inherit. */
   private buildClusterEnv(): Record<string, string> {
     const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
-      ...this.config.env,
+      ...childEnv({ ...process.env, ...this.config.env }),
       ORKIFY_SCRIPT: this.config.script,
       ORKIFY_WORKERS: String(this.config.workerCount),
       ORKIFY_PROCESS_NAME: this.config.name,
@@ -610,23 +608,20 @@ export class ManagedProcess extends EventEmitter {
       }
 
       if (!this.isShuttingDown) {
-        this.primaryRestarts++;
-        if (this.primaryRestarts <= this.config.maxRestarts) {
+        this.forgetCrashesIfStable(Date.now() - this.primaryCreatedAt);
+        if (this.crashRestarts < this.config.maxRestarts) {
+          this.crashRestarts++;
           const stderrContext = this.recentStderr.length
             ? `\n  Last stderr:\n    ${this.recentStderr.join('\n    ')}`
             : '';
           console.error(
-            `[${this.config.name}] Cluster primary exited unexpectedly (exit code ${code ?? 'null'}, signal ${signal ?? 'none'}), restarting... (${this.primaryRestarts}/${this.config.maxRestarts})${stderrContext}`
-          );
-          const backoffDelay = Math.min(
-            this.config.restartDelay * Math.pow(2, this.primaryRestarts - 1),
-            15000
+            `[${this.config.name}] Cluster primary exited unexpectedly (exit code ${code ?? 'null'}, signal ${signal ?? 'none'}), restarting... (${this.crashRestarts}/${this.config.maxRestarts})${stderrContext}`
           );
           this.restartTimer = setTimeout(() => {
             if (!this.isShuttingDown) {
               this.startCluster().catch((err) => this.logRestartFailure(err));
             }
-          }, backoffDelay);
+          }, this.restartBackoff());
         } else {
           const stderrContext = this.recentStderr.length
             ? `\n  Last stderr:\n    ${this.recentStderr.join('\n    ')}`
@@ -644,6 +639,16 @@ export class ManagedProcess extends EventEmitter {
     primary.on('error', (err) => {
       console.error(`[${this.config.name}] Cluster primary error:`, err.message);
     });
+  }
+
+  /** Crashes that are far apart are separate incidents, not a crash loop. */
+  private forgetCrashesIfStable(uptime: number): void {
+    if (uptime >= Math.max(STABLE_UPTIME, this.config.minUptime)) this.crashRestarts = 0;
+  }
+
+  /** Exponential backoff: delay * 2^(restarts-1), capped at 15s */
+  private restartBackoff(): number {
+    return Math.min(this.config.restartDelay * Math.pow(2, this.crashRestarts - 1), 15000);
   }
 
   /** A restart runs from a timer: a rejection nobody handles would stop the daemon. */
@@ -1053,7 +1058,7 @@ export class ManagedProcess extends EventEmitter {
     this.forkRestarts = 0;
     this.forkCrashes = 0;
     this.forkReady = false;
-    this.primaryRestarts = 0;
+    this.crashRestarts = 0;
     this.lastMemoryRestart = 0;
     this.workerMemoryCooldowns.clear();
     this.memoryRestartingWorkers.clear();
@@ -1274,6 +1279,20 @@ export class ManagedProcess extends EventEmitter {
       return this.forkProcess ? 1 : 0;
     }
     return this.clusterWorkers.size;
+  }
+
+  /**
+   * Whether the port of this process belongs to it right now. While the process is
+   * down, another program can take the port.
+   */
+  isServing(): boolean {
+    const child = this.forkProcess ?? this.clusterPrimary;
+    if (!child || hasExited(child) || !this.isRunning()) return false;
+    // Not every process reports its port (it can be bound by a child process), but
+    // one that did before will do so again after a restart.
+    if (this.detectedPort === undefined) return true;
+    if (this.config.execMode === ExecMode.FORK) return this.forkReady;
+    return Array.from(this.clusterWorkers.values()).some((worker) => worker.ready);
   }
 
   isRunning(): boolean {

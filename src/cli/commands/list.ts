@@ -5,6 +5,7 @@ import type { ProcessInfo } from '../../types/index.js';
 import { IPCMessageType, ProcessStatus } from '../../constants.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
 import { isElevated, listAllUsers } from '../../ipc/MultiUserClient.js';
+import { mapStrings, printable, printableMessage } from '../../sanitize.js';
 import { sleep } from '../parse.js';
 
 function formatUptime(ms: number): string {
@@ -131,8 +132,9 @@ export function formatProcessTable(
     },
   });
 
-  for (const proc of processes) {
-    const userCol = includeUser ? [chalk.blue(options?.showUser)] : [];
+  // Names and all other text come from the apps, with --all-users from other users
+  for (const proc of mapStrings(processes, printable)) {
+    const userCol = includeUser ? [chalk.blue(printable(options?.showUser))] : [];
 
     // For cluster mode, show each worker
     if (proc.workers.length > 1) {
@@ -256,7 +258,7 @@ async function followList(verbose: boolean, cache: boolean): Promise<void> {
     if (message.includes('ECONNREFUSED') || message.includes('ENOENT')) {
       console.log(chalk.gray('No processes running (daemon not started)'));
     } else {
-      console.error(chalk.red(`✗ Error: ${message}`));
+      console.error(chalk.red(`✗ Error: ${printableMessage(message)}`));
     }
     return;
   }
@@ -323,7 +325,7 @@ export const listCommand = new Command('list')
 
       // Show warnings first
       for (const warning of result.warnings) {
-        console.log(chalk.yellow(`⚠ ${warning}`));
+        console.log(chalk.yellow(`⚠ ${printable(warning)}`));
       }
 
       if (result.users.length === 0 && result.inaccessibleUsers.length === 0) {
@@ -352,7 +354,9 @@ export const listCommand = new Command('list')
       if (result.inaccessibleUsers.length > 0) {
         console.log('');
         console.error(
-          chalk.red(`✗ Could not access processes for: ${result.inaccessibleUsers.join(', ')}`)
+          chalk.red(
+            `✗ Could not access processes for: ${result.inaccessibleUsers.map(printable).join(', ')}`
+          )
         );
         process.exit(1);
       }
@@ -392,7 +396,7 @@ export const listCommand = new Command('list')
           );
         }
       } else {
-        console.error(chalk.red(`✗ Failed to list: ${response.error}`));
+        console.error(chalk.red(`✗ Failed to list: ${printableMessage(response.error)}`));
         process.exit(1);
       }
     } catch (err) {
@@ -400,7 +404,7 @@ export const listCommand = new Command('list')
       if (message.includes('ECONNREFUSED') || message.includes('ENOENT')) {
         console.log(chalk.gray('No processes running (daemon not started)'));
       } else {
-        console.error(chalk.red(`✗ Error: ${message}`));
+        console.error(chalk.red(`✗ Error: ${printableMessage(message)}`));
         process.exit(1);
       }
     } finally {

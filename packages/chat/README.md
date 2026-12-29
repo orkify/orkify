@@ -35,7 +35,9 @@ Or skip the install and use a CDN — no npm required:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  integrity="sha384-pwnByXCKVA5d59i9I5v0dnlhSIKA0MxSXwprwX+TyF7z9TuJzR9B53kEyX3FS4yF"
+  crossorigin="anonymous"
   data-widget-key="YOUR_KEY"
 ></script>
 ```
@@ -46,23 +48,18 @@ Works on any website — no framework required. Add a single script tag before `
 
 ### CDN (recommended)
 
-Served directly from npm via jsDelivr or unpkg — always up to date, no hosting needed:
+Served from npm via jsDelivr, no hosting needed:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  integrity="sha384-pwnByXCKVA5d59i9I5v0dnlhSIKA0MxSXwprwX+TyF7z9TuJzR9B53kEyX3FS4yF"
+  crossorigin="anonymous"
   data-widget-key="YOUR_KEY"
 ></script>
 ```
 
-Or pin to a specific version:
-
-```html
-<script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.0.0-beta.8/orkify-chat.js"
-  data-widget-key="YOUR_KEY"
-></script>
-```
+Keep both the version and the `integrity` attribute. The script runs in your website with full access to the page, and with them the browser only runs exactly the file published as this version, whatever happens to the CDN or to a later release. To update, copy both from the README of the new version: the hash is different for each one.
 
 ### Self-hosted
 
@@ -123,6 +120,8 @@ By default the component loads the script from jsDelivr CDN. To self-host:
 <OrkifyChat widgetKey="wk_..." src="/orkify-chat.js" />
 ```
 
+The default script is pinned: it is the widget of the installed package version, loaded with its integrity hash. Update the npm package to update the widget. For your own `src` you can pass an `integrity` hash as well.
+
 ## Visitor Identity
 
 There are three levels of integration:
@@ -161,7 +160,9 @@ Or with the script tag:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  integrity="sha384-pwnByXCKVA5d59i9I5v0dnlhSIKA0MxSXwprwX+TyF7z9TuJzR9B53kEyX3FS4yF"
+  crossorigin="anonymous"
   data-widget-key="YOUR_KEY"
   data-klipy-key="klipy_..."
 ></script>
@@ -171,7 +172,7 @@ GIFs sent from Discord are displayed in the widget automatically.
 
 ### Stickers
 
-Discord stickers sent by your team are rendered with full animation support. Animated stickers (Lottie format) play as smooth animations using lottie-web, loaded on demand. No configuration needed.
+Discord stickers sent by your team are rendered with full animation support. Animated stickers (Lottie format) play as smooth animations using lottie-web, loaded on demand. No configuration needed. The widget uses the lottie build without expressions, which would run code from the animation, and does not load fonts, images or other files a sticker refers to.
 
 ## Widget Attributes
 
@@ -192,16 +193,18 @@ A site with a CSP has to allow the widget explicitly, or it loads and then does 
 
 ```
 script-src  https://orkify.com/orkify-chat.js
-            https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie.min.js
+            https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie_light.min.js
 connect-src https://orkify.com https://api.klipy.com
-img-src     https://cdn.discordapp.com https://media.discordapp.net https://*.klipy.com
+img-src     https://cdn.discordapp.com https://media.discordapp.net https://*.klipy.com blob:
 ```
 
-Use the CDN URL in `script-src` instead if that is where you load it from. `connect-src` carries the chat API and the event stream; `img-src` the avatars and attachments from Discord and the GIF previews from Klipy. The lottie entry is only for animated stickers — blocked, a sticker renders as a text placeholder. Drop the Klipy entries if you do not set `data-klipy-key`.
+Use the CDN URL, with its version, in `script-src` instead if that is where you load it from. `'unsafe-eval'` is not needed. `connect-src` carries the chat API and the event stream; `img-src` the avatars and attachments from Discord, the GIF previews from Klipy, and (`blob:`) the preview of a picture the visitor is about to send. The lottie entry is only for animated stickers — blocked, a sticker renders as a text placeholder. Drop the Klipy entries if you do not set `data-klipy-key`.
 
 ## Where the Widget Talks To
 
 The widget resolves its API host itself, in this order: an explicit `data-api-base`, otherwise the origin that served the script, and `https://orkify.com` when that origin is a public CDN (jsDelivr, unpkg, cdnjs and the like). So the CDN snippet and a copy you host yourself both work, and a self-hosted orkify serving its own copy is reached without configuration.
+
+Links, pictures and downloads in a chat are only opened from `https:` addresses (`http:` between local addresses during development). Anything else is shown as plain text.
 
 ## Requirements
 

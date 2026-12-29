@@ -203,12 +203,46 @@ export default function ErrorPage({ error }: { error: Error }) {
 
 Each error includes: name, message, stack trace, page URL, and browser info.
 
+Query strings and fragments (`?token=...`, `#access_token=...`) are cut off all URLs in the report — the page URL as well as URLs in the message and the stack — because they often carry tokens or personal data. If yours are harmless and you need them:
+
+```tsx
+<OrkifyErrorCapture includeQuery />
+```
+
+Other personal data in an error message is reported as it is.
+
+### Source Code in Error Reports
+
+With each error, the dashboard gets the source lines around the stack frames in your browser bundle: up to 10 frames from up to 5 files, and per frame the line itself, 5 lines before and 5 after. With source maps these are lines of your original source. The source maps and the rest of your code stay on your server. To send no source lines:
+
+```typescript
+// app/orkify/errors/route.ts
+import { createErrorHandler } from '@orkify/next/error-handler';
+
+export const POST = createErrorHandler({ sourceContext: false });
+```
+
+Browser stacks then stay minified on the dashboard, because the mapping works on these lines. The option covers browser errors; errors on the server are reported by orkify itself. To send no source lines for either and still see original positions, set `ORKIFY_SOURCE_CONTEXT=off` for orkify instead, see [Source Map Support](https://github.com/orkify/orkify#source-map-support).
+
 ### Security
 
 - **Origin validation**: Rejects cross-origin requests. Supports `X-Forwarded-Host` for reverse proxy setups.
-- **Rate limiting**: Max 10 errors per 10 seconds per IP
-- **Payload validation**: Zod schema, 64 KB body limit, 100 stack line cap
+- **Rate limiting**: Per worker, max 10 errors per 10 seconds per client and 100 for all clients together
+- **Payload validation**: Zod schema, 64 KB body limit (the rest of a larger body is not read), 100 stack line cap
 - **No data reflection**: Response is always `{ ok: true }` — never echoes input
+
+A route handler only sees request headers, and a client can send any IP address in them. That is why there is a limit for all clients together: it holds even if someone uses a new address for each request, but such a client can use it up, and reports of other visitors are dropped meanwhile. If a proxy in front of your app passes on the client's address, name its header, so that one client is limited reliably:
+
+```typescript
+// app/orkify/errors/route.ts
+import { createErrorHandler } from '@orkify/next/error-handler';
+
+export const POST = createErrorHandler({
+  clientIpHeader: 'cf-connecting-ip', // Cloudflare. nginx: 'x-real-ip'
+});
+```
+
+The proxy has to overwrite what the client sends in this header (nginx: `proxy_set_header X-Real-IP $remote_addr;`), and the app must not be reachable around the proxy. With `x-forwarded-for`, the last entry counts, which is the one your nearest proxy added.
 
 ### Stack Normalization
 
@@ -233,14 +267,14 @@ Next.js encrypts Server Action payloads. If the key differs between cluster work
 
 ## Security Header Stripping
 
-orkify strips dangerous headers from external requests before they reach your app:
+orkify strips headers that only Next.js itself may set before they reach your app:
 
 | Header                    | CVE                       | Risk                                       |
 | ------------------------- | ------------------------- | ------------------------------------------ |
 | `x-middleware-subrequest` | CVE-2025-29927 (CVSS 9.1) | Bypasses Next.js middleware authentication |
 | `x-now-route-matches`     | CVE-2024-46982            | Cache poisoning via Vercel routing         |
 
-Headers are preserved on loopback requests (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) since Next.js uses them internally. Active in fork mode, cluster mode, and run mode with no configuration needed.
+The headers are removed from every request, including those from a reverse proxy on the same host. The one exception are requests that Next.js middleware sends to its own server: patched Next.js versions mark them with a secret id, and orkify keeps `x-middleware-subrequest` if that id is correct. Active in fork mode, cluster mode, and run mode with no configuration needed. This is an additional layer: still keep Next.js up to date.
 
 ## Version Skew Protection
 
@@ -248,7 +282,7 @@ During `orkify deploy`, old and new workers coexist briefly. If client-side bund
 
 orkify auto-sets `NEXT_DEPLOYMENT_ID` during deploy (format: `v{version}-{artifactSlice}-{deployTime}`), unique per deploy — even a redeploy of the same artifact gets a new id. Next.js uses this to tag asset URLs and handle version mismatches gracefully. If you set `NEXT_DEPLOYMENT_ID` in your secrets, orkify won't overwrite it.
 
-The cache handlers scope every entry to the deployment (`next:isr:<deployment>:<key>`, `next:cache:<deployment>:<key>`), so a new deploy never serves pages rendered by the previous build (whose hashed CSS/JS chunks no longer exist). Without a deployment id (`orkify up` / `orkify run`), the scope is Next's `.next/BUILD_ID`. Entries expire after at most 7 days, so old deployments' entries age out of the file-backed cache on their own. Tags are not scoped — `revalidateTag()` applies across builds.
+The cache handlers scope every entry to the deployment (`next:isr:<deployment>:<key>`, `next:cache:<deployment>:<key>`), so a new deploy never serves pages rendered by the previous build (whose hashed CSS/JS chunks no longer exist). Without a deployment id (`orkify up` / `orkify run`), the scope is Next's `.next/BUILD_ID`. Entries expire after at most 7 days, so old deployments' entries age out of the file-backed cache on their own, or earlier if it reaches its [disk limit](https://github.com/orkify/orkify/tree/main/packages/cache#disk-limits). Tags are not scoped — `revalidateTag()` applies across builds.
 
 ## Requirements
 

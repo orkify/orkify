@@ -1,29 +1,72 @@
 import ig, { type Ignore } from 'ignore';
+import { randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { pack } from 'tar-stream';
 import { ORKIFY_HOME } from '../constants.js';
 
 // Always exclude these patterns
-const ALWAYS_EXCLUDE = [
-  'node_modules',
-  '.git',
-  '.gitignore',
+const ALWAYS_EXCLUDE = ['node_modules', '.git', '.gitignore', '.orkify'];
+
+// Files that usually hold credentials. `deploy.include` in orkify.yml can bring
+// single ones back.
+const CREDENTIAL_FILES = ig().add([
   '.env',
-  '.env.local',
-  '.env.production',
-  '.env.staging',
-  '.orkify',
-];
+  '.env.*',
+  '!.env.example',
+  '!.env.sample',
+  '!.env.template',
+  '.git-credentials',
+  '.netrc',
+  '_netrc',
+  '.pypirc',
+  '*.p12',
+  '*.pfx',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+]);
+
+const PACKAGE_MANAGER_CONFIGS = ['.npmrc', '.yarnrc', '.yarnrc.yml'];
+// A token written into the file. `${NPM_TOKEN}` only names a variable.
+const PACKAGE_MANAGER_TOKEN =
+  /^[^#;\n]*(?:_authToken|_auth|_password|npmAuthToken|npmAuthIdent)["']?\s*[:=\s]\s*["']?[^\s"'$]/im;
+
+/**
+ * Whether a file holds a credential. `.npmrc`, `*.pem` and `*.key` are often
+ * harmless and needed (registry settings, CA certificates), so their content decides.
+ */
+function isCredentialFile(absPath: string, relPath: string): boolean {
+  if (CREDENTIAL_FILES.ignores(relPath)) return true;
+  const name = basename(absPath);
+  if (PACKAGE_MANAGER_CONFIGS.includes(name)) {
+    return PACKAGE_MANAGER_TOKEN.test(readFileSync(absPath, 'utf-8'));
+  }
+  if (!/\.(key|pem)$/i.test(name)) return false;
+  const content = readFileSync(absPath);
+  // 0x30 starts a binary (DER) key
+  return content.includes('PRIVATE KEY-----') || (/\.key$/i.test(name) && content[0] === 0x30);
+}
+
+interface WalkOptions {
+  builtinIgnore: Ignore;
+  /** Credential files to pack anyway. */
+  include: Ignore;
+  /** Receives the path of every credential file that was left out. */
+  onExclude?: (absPath: string) => void;
+}
 
 interface IgnoreFilter {
   dir: string;
@@ -103,7 +146,7 @@ function walkDirectory(
   dir: string,
   projectDir: string,
   parentFilters: IgnoreFilter[],
-  builtinIgnore: Ignore
+  options: WalkOptions
 ): string[] {
   const files: string[] = [];
 
@@ -118,14 +161,18 @@ function walkDirectory(
     const isDir = entry.isDirectory();
 
     // Check built-in excludes
-    if (builtinIgnore.ignores(relToProject + (isDir ? '/' : ''))) continue;
+    if (options.builtinIgnore.ignores(relToProject + (isDir ? '/' : ''))) continue;
 
     // Check gitignore filters
     if (isIgnoredByFilters(absPath, isDir, filters)) continue;
 
     if (isDir) {
-      files.push(...walkDirectory(absPath, projectDir, filters, builtinIgnore));
+      files.push(...walkDirectory(absPath, projectDir, filters, options));
     } else if (entry.isFile()) {
+      if (isCredentialFile(absPath, relToProject) && !options.include.ignores(relToProject)) {
+        options.onExclude?.(absPath);
+        continue;
+      }
       files.push(absPath);
     }
   }
@@ -145,7 +192,8 @@ interface FileDep {
  * a map of the collected files — or null if there are no file deps.
  */
 export function bundleFileDeps(
-  projectDir: string
+  projectDir: string,
+  options?: TarballOptions
 ): null | { rewrittenPkg: string; rewrittenLock: null | string; fileDeps: Map<string, FileDep> } {
   const pkgPath = join(projectDir, 'package.json');
   if (!existsSync(pkgPath)) return null;
@@ -169,8 +217,11 @@ export function bundleFileDeps(
       }
 
       const ancestorFilters = collectAncestorFilters(depDir);
-      const builtinIgnore = ig().add(ALWAYS_EXCLUDE);
-      const files = walkDirectory(depDir, depDir, ancestorFilters, builtinIgnore);
+      const files = walkDirectory(depDir, depDir, ancestorFilters, {
+        builtinIgnore: ig().add(ALWAYS_EXCLUDE),
+        include: ig().add(options?.include ?? []),
+        onExclude: options?.onExclude,
+      });
 
       // Normalize the relative path (strip leading ./) to match lock file keys
       const normalizedRel = relative(projectDir, depDir).split(sep).join('/');
@@ -240,71 +291,93 @@ export function bundleFileDeps(
  */
 export interface TarballOptions {
   excludeSourceMaps?: boolean;
+  /** Patterns of credential files to pack although they are left out by default. */
+  include?: string[];
+  /** Receives the path of every credential file that was left out. */
+  onExclude?: (absPath: string) => void;
 }
 
 export async function createTarball(projectDir: string, options?: TarballOptions): Promise<string> {
   const artifactsDir = join(ORKIFY_HOME, 'tmp');
-  if (!existsSync(artifactsDir)) {
-    mkdirSync(artifactsDir, { recursive: true });
-  }
+  mkdirSync(artifactsDir, { recursive: true });
+  chmodSync(artifactsDir, 0o700); // An older version may have created it
 
-  const tarPath = join(artifactsDir, `deploy-${Date.now()}.tar.gz`);
+  const tarPath = join(
+    artifactsDir,
+    `deploy-${Date.now()}-${randomBytes(4).toString('hex')}.tar.gz`
+  );
   const ancestorFilters = collectAncestorFilters(projectDir);
   const excludes = options?.excludeSourceMaps ? [...ALWAYS_EXCLUDE, '*.map'] : ALWAYS_EXCLUDE;
-  const builtinIgnore = ig().add(excludes);
-  const files = walkDirectory(projectDir, projectDir, ancestorFilters, builtinIgnore);
+  const files = walkDirectory(projectDir, projectDir, ancestorFilters, {
+    builtinIgnore: ig().add(excludes),
+    include: ig().add(options?.include ?? []),
+    onExclude: options?.onExclude,
+  });
 
   // Check for file: deps to bundle
-  const bundle = bundleFileDeps(projectDir);
+  const bundle = bundleFileDeps(projectDir, options);
 
   const p = pack();
   const gzip = createGzip();
-  const output = createWriteStream(tarPath);
+  const output = createWriteStream(tarPath, { flags: 'wx', mode: 0o600 });
 
   const done = pipeline(p, gzip, output);
 
-  for (const file of files) {
-    const rel = relative(projectDir, file).split(sep).join('/');
+  try {
+    for (const file of files) {
+      const rel = relative(projectDir, file).split(sep).join('/');
 
-    // Skip package.json and package-lock.json if we need to rewrite them
-    if (bundle && (rel === 'package.json' || (rel === 'package-lock.json' && bundle.rewrittenLock)))
-      continue;
+      // Skip package.json and package-lock.json if we need to rewrite them
+      if (
+        bundle &&
+        (rel === 'package.json' || (rel === 'package-lock.json' && bundle.rewrittenLock))
+      )
+        continue;
 
-    const stat = statSync(file);
-    p.entry({ name: rel, size: stat.size, mode: stat.mode, mtime: stat.mtime }, readFileSync(file));
-  }
-
-  if (bundle) {
-    // Add rewritten package.json
-    const content = Buffer.from(bundle.rewrittenPkg);
-    p.entry({ name: 'package.json', size: content.length }, content);
-
-    // Add rewritten package-lock.json
-    if (bundle.rewrittenLock) {
-      const lockContent = Buffer.from(bundle.rewrittenLock);
-      p.entry({ name: 'package-lock.json', size: lockContent.length }, lockContent);
+      const stat = statSync(file);
+      p.entry(
+        { name: rel, size: stat.size, mode: stat.mode, mtime: stat.mtime },
+        readFileSync(file)
+      );
     }
 
-    // Add bundled file: dep contents
-    for (const [name, dep] of bundle.fileDeps) {
-      for (const file of dep.files) {
-        const rel = relative(dep.dir, file).split(sep).join('/');
-        const stat = statSync(file);
-        p.entry(
-          {
-            name: `.file-deps/${name}/${rel}`,
-            size: stat.size,
-            mode: stat.mode,
-            mtime: stat.mtime,
-          },
-          readFileSync(file)
-        );
+    if (bundle) {
+      // Add rewritten package.json
+      const content = Buffer.from(bundle.rewrittenPkg);
+      p.entry({ name: 'package.json', size: content.length }, content);
+
+      // Add rewritten package-lock.json
+      if (bundle.rewrittenLock) {
+        const lockContent = Buffer.from(bundle.rewrittenLock);
+        p.entry({ name: 'package-lock.json', size: lockContent.length }, lockContent);
+      }
+
+      // Add bundled file: dep contents
+      for (const [name, dep] of bundle.fileDeps) {
+        for (const file of dep.files) {
+          const rel = relative(dep.dir, file).split(sep).join('/');
+          const stat = statSync(file);
+          p.entry(
+            {
+              name: `.file-deps/${name}/${rel}`,
+              size: stat.size,
+              mode: stat.mode,
+              mtime: stat.mtime,
+            },
+            readFileSync(file)
+          );
+        }
       }
     }
-  }
 
-  p.finalize();
-  await done;
+    p.finalize();
+    await done;
+  } catch (err) {
+    p.destroy();
+    await done.catch(() => {});
+    rmSync(tarPath, { force: true });
+    throw err;
+  }
 
   return tarPath;
 }

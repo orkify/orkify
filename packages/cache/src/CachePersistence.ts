@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { CacheSnapshot, SerializedCacheEntry } from './types.js';
 import { CACHE_DIR } from './constants.js';
+import { CACHE_DIR_MODE, CACHE_FILE_MODE, cacheFileName } from './paths.js';
 import { deserialize, serialize, type Serialized } from './serialize.js';
 
 /** On-disk format — values are encoded as { data, encoding } */
@@ -22,13 +23,13 @@ export class CachePersistence {
   private filePath: string;
 
   constructor(processName: string) {
-    this.filePath = join(CACHE_DIR, `${processName}.json`);
+    this.filePath = join(CACHE_DIR, `${cacheFileName(processName)}.json`);
   }
 
   async save(snapshot: CacheSnapshot): Promise<void> {
     const dir = dirname(this.filePath);
     if (!existsSync(dir)) {
-      await mkdir(dir, { recursive: true });
+      await mkdir(dir, { recursive: true, mode: CACHE_DIR_MODE });
     }
 
     const diskEntries: Array<[string, DiskEntry]> = snapshot.entries.map(([key, entry]) => {
@@ -47,7 +48,10 @@ export class CachePersistence {
 
     // Atomic write: temp file → rename
     const tmpPath = this.filePath + '.tmp';
-    await writeFile(tmpPath, JSON.stringify(diskData), 'utf-8');
+    await writeFile(tmpPath, JSON.stringify(diskData), {
+      encoding: 'utf-8',
+      mode: CACHE_FILE_MODE,
+    });
     await rename(tmpPath, this.filePath);
   }
 

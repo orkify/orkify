@@ -18,9 +18,9 @@
 import type { CacheWorkerMessage } from '@orkify/cache/types';
 import { CachePrimary } from '@orkify/cache/primary';
 import cluster, { type Worker } from 'node:cluster';
-import { createHash } from 'node:crypto';
-import { createServer, type Server } from 'node:net';
+import { type Server } from 'node:net';
 import { CACHE_FLUSH_TIMEOUT, METRICS_PROBE_IMPORT } from '../constants.js';
+import { createStickyServer, StickySessions } from './sticky.js';
 
 // Force round-robin scheduling on all platforms
 // By default, Windows uses "shared handle" where workers compete for connections,
@@ -60,7 +60,7 @@ interface WorkerState {
 }
 
 const workers = new Map<number, WorkerState>();
-const stickySessionMap = new Map<string, WorkerState>(); // Session ID -> Worker mapping
+const stickySessions = new StickySessions<WorkerState>();
 const freeSlots = new Set<number>();
 let isShuttingDown = false;
 let isReloading = false;
@@ -132,6 +132,7 @@ function setupCluster(): void {
     if (state) {
       const slotId = state.id;
       workers.delete(worker.id);
+      stickySessions.deleteWorker(state);
 
       // Only mark slot as free if no other worker is using it
       // (during reload, the replacement worker already holds this slot)
@@ -221,11 +222,12 @@ function setupCluster(): void {
 
     // Handle sticky session registration from @socket.io/sticky
     // Workers send these messages when clients connect/disconnect
-    const msg = message as { type?: string; data?: string };
-    if (msg.type === 'sticky:connection' && msg.data) {
-      stickySessionMap.set(msg.data, state);
-    } else if (msg.type === 'sticky:disconnection' && msg.data) {
-      stickySessionMap.delete(msg.data);
+    const msg = message as null | { type?: string; data?: unknown };
+    if (typeof msg?.data !== 'string' || !msg.data) return;
+    if (msg.type === 'sticky:connection') {
+      stickySessions.add(msg.data, state);
+    } else if (msg.type === 'sticky:disconnection') {
+      stickySessions.delete(msg.data);
     }
   });
 }
@@ -280,6 +282,13 @@ function spawnWorker(slotId?: number): WorkerState {
   };
 
   workers.set(worker.id, state);
+
+  worker.on('error', (err) => {
+    if (!worker.process.pid) throw err; // could not be started at all
+    // A message or connection could not be delivered, e.g. because the worker is
+    // just exiting. Its exit is handled elsewhere.
+    log(`Worker ${workerId} error: ${err.message}`);
+  });
 
   // With silent: true each worker gets its own stdout/stderr streams.
   // Relay to the daemon via IPC with the real workerId for per-worker
@@ -612,68 +621,48 @@ async function shutdown(): Promise<void> {
 // Sticky session support - intercept connections and route by session
 // Uses the same message format as @socket.io/sticky for compatibility
 function setupStickyServer(port: number): void {
-  const workerArray = () => Array.from(workers.values()).filter((w) => w.ready);
   let currentIndex = 0;
 
-  stickyServer = createServer((socket) => {
-    socket.on('data', (buffer) => {
-      const activeWorkers = workerArray();
-      if (activeWorkers.length === 0) {
-        socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-        return;
-      }
+  const server = createStickyServer((socket, buffer) => {
+    const activeWorkers = Array.from(workers.values()).filter((w) => w.ready);
+    if (activeWorkers.length === 0) {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n', () => socket.destroy());
+      return;
+    }
 
-      const data = buffer.toString();
+    const sessionId = extractSessionId(buffer);
+    let targetWorker: WorkerState;
 
-      // Extract session ID for sticky routing
-      const sessionId = extractSessionId(buffer);
-      let targetWorker: WorkerState;
+    if (sessionId) {
+      targetWorker = stickySessions.route(sessionId, activeWorkers);
+    } else {
+      // Round-robin for new connections without session ID
+      currentIndex = (currentIndex + 1) % activeWorkers.length;
+      targetWorker = activeWorkers[currentIndex];
+    }
 
-      if (sessionId) {
-        // Check if we have a cached worker for this session
-        // stickySessionMap is populated by workers via IPC when they create sessions
-        const cachedWorker = stickySessionMap.get(sessionId);
-        if (cachedWorker && activeWorkers.includes(cachedWorker)) {
-          targetWorker = cachedWorker;
-        } else {
-          // Hash session to worker for consistent routing
-          const hash = createHash('sha256').update(sessionId).digest('hex');
-          const num = parseInt(hash.substring(0, 8), 16);
-          const workerIndex = num % activeWorkers.length;
-          targetWorker = activeWorkers[workerIndex];
-          stickySessionMap.set(sessionId, targetWorker);
+    // Send in the format that @socket.io/sticky's setupWorker expects
+    targetWorker.worker.send(
+      { type: 'sticky:connection', data: buffer.toString() },
+      socket,
+      { keepOpen: false },
+      (err: Error | null) => {
+        if (err) {
+          socket.destroy();
         }
-      } else {
-        // Round-robin for new connections without session ID
-        currentIndex = (currentIndex + 1) % activeWorkers.length;
-        targetWorker = activeWorkers[currentIndex];
       }
+    );
+  });
+  stickyServer = server;
 
-      // Send in the format that @socket.io/sticky's setupWorker expects
-      targetWorker.worker.send(
-        { type: 'sticky:connection', data },
-        socket,
-        { keepOpen: false },
-        (err: Error | null) => {
-          if (err) {
-            socket.destroy();
-          }
-        }
-      );
-    });
+  server.on('error', (err) => {
+    if (!server.listening) throw err; // e.g. the port is in use
+    // A single connection could not be accepted, e.g. too many open files
+    log(`Sticky balancer error: ${err.message}`);
   });
 
-  stickyServer.listen(port, () => {
+  server.listen(port, () => {
     log(`Sticky balancer listening on port ${port}`);
-  });
-
-  // Clean up session mappings when workers exit
-  cluster.on('exit', (worker) => {
-    stickySessionMap.forEach((value, key) => {
-      if (value.worker === worker) {
-        stickySessionMap.delete(key);
-      }
-    });
   });
 }
 

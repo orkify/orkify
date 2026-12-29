@@ -32,6 +32,11 @@
       "import": "./dist/api-base.js",
       "default": "./dist/api-base.js"
     },
+    "./embed": {
+      "types": "./dist/embed.d.ts",
+      "import": "./dist/embed.js",
+      "default": "./dist/embed.js"
+    },
     "./widget": "./orkify-chat.js"
   },
   "files": [

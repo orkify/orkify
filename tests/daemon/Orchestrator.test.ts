@@ -233,6 +233,66 @@ describe('Orchestrator', () => {
     }, 15000);
   });
 
+  describe('characters in process names', () => {
+    const ODD = ['a\x1b[2Jb', 'a\nb', 'a\x7f', 'a\x9b1m', 'a\u202eb', 'a\u200bb'];
+
+    it.each(ODD)('refuses a new process named %j', async (name) => {
+      const orkify = new Orchestrator();
+      const error: Error = await orkify.up(makePayload(name)).then(
+        () => expect.fail('was accepted'),
+        (err) => err
+      );
+      expect(error.message).toContain('control or invisible characters');
+      expect(error.message).not.toContain(name);
+      expect(orkify.list()).toEqual([]);
+    });
+
+    it('checks the default name as well', async () => {
+      const script = join(tempDir, 'a\u200bb.js');
+      writeFileSync(script, '');
+      await expect(new Orchestrator().up({ script, cwd: tempDir })).rejects.toThrow('invisible');
+    });
+
+    it.each(['../../x', 'a/b', '/tmp/x', 'a\\b', '.', '..'])(
+      'refuses a new process named %j, because it is used as a file name',
+      async (name) => {
+        const orkify = new Orchestrator();
+        try {
+          await expect(orkify.up(makePayload(name))).rejects.toThrow('Process name must not be');
+          await expect(orkify.up(makePayload('a\0b'))).rejects.toThrow('control');
+          expect(orkify.list()).toEqual([]);
+        } finally {
+          await orkify.shutdown();
+        }
+      }
+    );
+
+    it('accepts names in all languages', async () => {
+      const orkify = new Orchestrator();
+      try {
+        const names = ['grüße', '中文', 'emoji-👩\u200d💻', '@scope app'];
+        for (const name of names) await orkify.up(makePayload(name));
+        expect(orkify.list().map((p) => p.name)).toEqual(names);
+      } finally {
+        await orkify.shutdown();
+      }
+    }, 15000);
+
+    it('still restores and controls processes that already have such a name', async () => {
+      const orkify = new Orchestrator();
+      const name = 'old\x1b[31m';
+      try {
+        const [info] = await orkify.restoreFromMemory([makeConfig(name)]);
+        expect(info.name).toBe(name);
+        expect(await orkify.restart(name)).toHaveLength(1);
+        expect((await orkify.reconcile([makeConfig(name)])).failed).toEqual([]);
+        expect(await orkify.down(name)).toHaveLength(1);
+      } finally {
+        await orkify.shutdown();
+      }
+    }, 15000);
+  });
+
   describe('getProcess', () => {
     it('resolves process by numeric id', async () => {
       const orkify = new Orchestrator();
@@ -264,6 +324,35 @@ describe('Orchestrator', () => {
       const orkify = new Orchestrator();
       expect(() => orkify.getProcess('nonexistent')).toThrow('not found');
     });
+
+    it('takes a name that starts with a number as a name, not as an id', async () => {
+      const orkify = new Orchestrator();
+
+      try {
+        await orkify.up(makePayload('id-zero'));
+        for (const target of ['0d-app', '0x0', '0.5', ' 0', '']) {
+          expect(() => orkify.getProcess(target)).toThrow('not found');
+          await expect(orkify.down(target)).rejects.toThrow('not found');
+        }
+        await orkify.up(makePayload('0d-app'));
+        expect(orkify.getProcess('0d-app')?.id).toBe(1);
+      } finally {
+        await orkify.shutdown();
+      }
+    }, 15000);
+
+    it('prefers a name over an id', async () => {
+      const orkify = new Orchestrator();
+
+      try {
+        await orkify.up(makePayload('first'));
+        await orkify.up(makePayload('0'));
+        expect(orkify.getProcess('0')?.id).toBe(1);
+        expect(orkify.getProcess(0)?.config.name).toBe('first');
+      } finally {
+        await orkify.shutdown();
+      }
+    }, 15000);
 
     it('throws for unknown numeric id', () => {
       const orkify = new Orchestrator();

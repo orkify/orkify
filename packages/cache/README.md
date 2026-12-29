@@ -175,22 +175,36 @@ cache.configure({
   maxCounters: 50_000, // default: 10,000 — separate cap for incr() entries
   defaultTtl: 300, // default: no expiry (seconds)
   maxMemorySize: 100 * 1024 * 1024, // default: 64 MB per worker
+  maxDiskSize: 2 * 1024 ** 3, // default: 512 MB
+  maxDiskEntries: 100_000, // default: 50,000
   maxValueSize: 2 << 20, // default: 1 MB
   fileBacked: true, // default: true — evicted entries spill to disk
 });
 ```
 
-| Option          | Default                 | Description                                                                    |
-| --------------- | ----------------------- | ------------------------------------------------------------------------------ |
-| `maxEntries`    | `10,000`                | Maximum entries before LRU eviction kicks in                                   |
-| `maxCounters`   | `10,000`                | Maximum `incr()` counters, separate from `maxEntries`                          |
-| `defaultTtl`    | `undefined` (no expiry) | Default TTL in seconds for entries without an explicit `ttl`                   |
-| `fileBacked`    | `true`                  | Persist evicted entries to disk, survive restarts, read via `getAsync()`       |
-| `maxMemorySize` | `67,108,864` (64 MB)    | Memory limit in bytes per worker for LRU eviction                              |
-| `maxValueSize`  | `1,048,576` (1 MB)      | Maximum byte size of a single serialized value                                 |
-| `tags`          | `undefined`             | String tags for `set()` — used with `invalidateTag()` for grouped invalidation |
+| Option           | Default                 | Description                                                                    |
+| ---------------- | ----------------------- | ------------------------------------------------------------------------------ |
+| `maxEntries`     | `10,000`                | Maximum entries before LRU eviction kicks in                                   |
+| `maxCounters`    | `10,000`                | Maximum `incr()` counters, separate from `maxEntries`                          |
+| `defaultTtl`     | `undefined` (no expiry) | Default TTL in seconds for entries without an explicit `ttl`                   |
+| `fileBacked`     | `true`                  | Persist evicted entries to disk, survive restarts, read via `getAsync()`       |
+| `maxMemorySize`  | `67,108,864` (64 MB)    | Memory limit in bytes per worker for LRU eviction                              |
+| `maxDiskSize`    | `536,870,912` (512 MB)  | Disk limit in bytes for the file-backed layer                                  |
+| `maxDiskEntries` | `50,000`                | Maximum entries in the file-backed layer                                       |
+| `maxValueSize`   | `1,048,576` (1 MB)      | Maximum byte size of a single serialized value                                 |
+| `tags`           | `undefined`             | String tags for `set()` — used with `invalidateTag()` for grouped invalidation |
 
 The cache is file-backed by default — evicted entries spill to disk and the cache survives restarts. The sync `get()` path is unaffected (pure Map lookup, zero disk I/O). Disk reads only happen on `getAsync()` for entries not in memory. To disable the disk layer: `cache.configure({ fileBacked: false })`.
+
+### Disk limits
+
+The disk layer is bounded by `maxDiskSize` and `maxDiskEntries`, per process name. When either is reached, expired entries are removed first, then the ones that have been on disk the longest. The limits are applied on each write and on startup, also to files left by a crash or by an older version.
+
+The defaults leave room for far more than fits in memory. They grow with the memory limits, so raising those does not make entries disappear on a restart: `maxDiskSize` is at least 8 times `maxMemorySize`, `maxDiskEntries` at least 5 times `maxEntries`. For no limit, set `Number.MAX_SAFE_INTEGER`.
+
+In cluster mode the primary, which runs the installed orkify CLI, applies the limits. It needs a CLI version that knows them.
+
+The files are in `~/.orkify/cache/<process name>/`, readable by the owner only. A directory that belongs to another user is not used at all; the cache then stays in memory.
 
 ## How It Works
 

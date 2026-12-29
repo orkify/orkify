@@ -22,6 +22,11 @@ import { useEffect } from 'react';
 interface OrkifyErrorCaptureProps {
   /** API route endpoint. Default: `/orkify/errors` */
   endpoint?: string;
+  /**
+   * Report URLs with their query string and fragment. They often carry tokens or
+   * personal data, so by default they are cut off, also in messages and stacks.
+   */
+  includeQuery?: boolean;
   /** Max errors to report per page load. Default: 10 */
   maxErrors?: number;
 }
@@ -64,6 +69,15 @@ const recentHashes = new Map<string, number>();
 let errorCount = 0;
 let configuredEndpoint = '/orkify/errors';
 let configuredMax = 10;
+let configuredQuery = false;
+
+/** Cut off the query string and fragment of each URL in a text, but not the `:line:column` after it. */
+export function stripUrlQueries(text: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>]+/gi, (url) => {
+    const end = url.search(/[?#]/);
+    return end === -1 ? url : url.slice(0, end) + (/(?::\d+:\d+)?\)?$/.exec(url)?.[0] ?? '');
+  });
+}
 
 /** Flush expired dedup entries (older than 5 seconds). */
 function flushExpired(): void {
@@ -71,6 +85,11 @@ function flushExpired(): void {
   for (const [hash, ts] of recentHashes) {
     if (ts < cutoff) recentHashes.delete(hash);
   }
+}
+
+function pageUrl(): string {
+  if (typeof location === 'undefined') return '';
+  return configuredQuery ? location.href : location.href.split(/[?#]/)[0];
 }
 
 /** Send an error report to the server endpoint. */
@@ -91,15 +110,16 @@ function sendError(
   recentHashes.set(hash, Date.now());
   errorCount++;
 
+  const clean = configuredQuery ? (text: string): string => text : stripUrlQueries;
   void fetch(configuredEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       name,
-      message,
-      stack: normalizedStack,
+      message: clean(message),
+      stack: clean(normalizedStack),
       errorType,
-      url: typeof location !== 'undefined' ? location.href : '',
+      url: pageUrl(),
       userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
       timestamp: Date.now(),
     }),
@@ -135,11 +155,13 @@ export function reportError(error: unknown): void {
  */
 export function OrkifyErrorCapture({
   endpoint = '/orkify/errors',
+  includeQuery = false,
   maxErrors = 10,
 }: OrkifyErrorCaptureProps): null {
   useEffect(() => {
     configuredEndpoint = endpoint;
     configuredMax = maxErrors;
+    configuredQuery = includeQuery;
 
     const onError = (event: ErrorEvent): void => {
       const err = event.error;
@@ -171,7 +193,7 @@ export function OrkifyErrorCapture({
       window.removeEventListener('error', onError);
       window.removeEventListener('unhandledrejection', onRejection);
     };
-  }, [endpoint, maxErrors]);
+  }, [endpoint, includeQuery, maxErrors]);
 
   return null;
 }

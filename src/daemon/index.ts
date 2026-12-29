@@ -1,12 +1,19 @@
 import { spawn as spawnChild } from 'node:child_process';
 import { openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { DAEMON_LOG_FILE } from '../constants.js';
+import { DAEMON_LOG_FILE, STABLE_UPTIME } from '../constants.js';
+import { PRIVATE_FILE_MODE } from '../private-files.js';
 import { startDaemon } from './startDaemon.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+
+// Set when this daemon was started by crash recovery. Removed from the environment
+// right away, because the apps inherit it.
+let startedByRecovery = !!process.env.ORKIFY_CRASH_RECOVERY;
+delete process.env.ORKIFY_CRASH_RECOVERY;
 
 const ctx = await startDaemon({ foreground: false });
 const { orchestrator, gracefulShutdown, cleanup } = ctx;
@@ -14,11 +21,11 @@ const { orchestrator, gracefulShutdown, cleanup } = ctx;
 /**
  * Spawn a detached crash-recovery process that will start a new daemon
  * and restore all running process configs. Only runs once — if this daemon
- * was itself started by crash recovery (ORKIFY_CRASH_RECOVERY is set),
- * we skip to prevent infinite crash loops.
+ * was itself started by crash recovery, we skip to prevent infinite crash loops.
+ * Resolves when the recovery process has received the state to restore.
  */
-function crashRecovery(): void {
-  if (process.env.ORKIFY_CRASH_RECOVERY) {
+async function crashRecovery(): Promise<void> {
+  if (startedByRecovery) {
     console.error('Skipping crash recovery — this daemon was started by crash recovery');
     return;
   }
@@ -48,18 +55,29 @@ function crashRecovery(): void {
     cleanup();
     ctx.markSkipServerStop();
 
-    const logFd = openSync(DAEMON_LOG_FILE, 'a');
+    const logFd = openSync(DAEMON_LOG_FILE, 'a', PRIVATE_FILE_MODE);
 
     const child = spawnChild(process.execPath, [recoveryScript], {
       detached: true,
-      stdio: ['ignore', logFd, logFd],
-      env: { ...process.env, ORKIFY_CRASH_RECOVERY: payload },
+      stdio: ['pipe', logFd, logFd],
+      env: { ...process.env, ORKIFY_CRASH_RECOVERY: '1' },
     });
     child.unref();
+    child.on('error', (err) => {
+      console.error('Crash recovery: recovery process failed to start:', err.message);
+    });
 
     console.error(`Crash recovery: spawned recovery process (PID: ${child.pid})`);
+
+    // The payload contains the environment of every app. Unlike environment
+    // variables, stdin is not passed on to the processes started from there, and
+    // unlike a file it also works when the disk is full.
+    if (child.stdin) await finished(child.stdin.end(payload));
   } catch (err) {
-    console.error('Crash recovery: failed to spawn recovery process:', (err as Error).message);
+    console.error(
+      'Crash recovery: failed to hand over to the recovery process:',
+      (err as Error).message
+    );
   }
 }
 
@@ -83,15 +101,17 @@ process.on('SIGINT', async () => {
 
 process.on('uncaughtException', async (err) => {
   console.error('Uncaught exception:', err);
-  crashRecovery();
+  const handover = crashRecovery();
   await gracefulShutdown();
+  await handover;
   process.exit(1);
 });
 
 process.on('unhandledRejection', async (reason) => {
   console.error('Unhandled rejection:', reason);
-  crashRecovery();
+  const handover = crashRecovery();
   await gracefulShutdown();
+  await handover;
   process.exit(1);
 });
 
@@ -104,11 +124,11 @@ ctx
     // If this daemon was started by crash recovery, re-enable crash recovery
     // after a stability window. If it crashes again within 60s it's likely
     // the same root cause — the guard in crashRecovery() prevents a loop.
-    if (process.env.ORKIFY_CRASH_RECOVERY) {
+    if (startedByRecovery) {
       const stabilityTimer = setTimeout(() => {
-        delete process.env.ORKIFY_CRASH_RECOVERY;
+        startedByRecovery = false;
         console.log('Crash recovery re-enabled after stability window');
-      }, 60_000);
+      }, STABLE_UPTIME);
       stabilityTimer.unref();
     }
   })

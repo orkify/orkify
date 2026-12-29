@@ -196,17 +196,26 @@ try {
       }
     }
 
-    // CVE-2025-29927 / CVE-2024-46982: strip dangerous headers from external requests
+    // CVE-2025-29927 / CVE-2024-46982: strip headers that only the framework itself
+    // may set. The peer address says nothing about the sender: behind a reverse
+    // proxy on the same host every request comes from loopback. Next.js versions
+    // that send themselves x-middleware-subrequest prove it with a secret id.
     try {
-      const _stripHeaders = ["x-middleware-subrequest", "x-now-route-matches"];
+      const _internalHeaders = ["x-middleware-subrequest", "x-now-route-matches"];
       const _isLoopback = (a) => a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+      const _isOwnSubrequest = (req, header) => {
+        const id = globalThis[Symbol.for("@next/middleware-subrequest-id")];
+        return header === "x-middleware-subrequest" && !!id
+          && req.headers["x-middleware-subrequest-id"] === id
+          && _isLoopback(req.socket?.remoteAddress || "");
+      };
       function _wrapEmit(Server) {
         const orig = Server.prototype.emit;
         Server.prototype.emit = function(event, ...args) {
           if (event === "request") {
             const req = args[0];
-            if (!_isLoopback(req?.socket?.remoteAddress || "")) {
-              for (const h of _stripHeaders) delete req.headers[h];
+            for (const h of _internalHeaders) {
+              if (!_isOwnSubrequest(req, h)) delete req.headers[h];
             }
           }
           return orig.apply(this, [event, ...args]);
@@ -317,6 +326,7 @@ export const MCP_TOKEN_PREFIX = 'orkify_mcp_';
 // Deploy
 export const ORKIFY_DEPLOYS_DIR = join(ORKIFY_HOME, 'deploys');
 export const DEPLOY_META_FILE = 'orkify-deploy-meta.json';
+export const LAST_DEPLOYED_FILE = 'last-deployed.json';
 export const DEPLOY_CRASH_WINDOW_DEFAULT = 30; // seconds
 export const ORKIFY_CONFIG_FILE = 'orkify.yml';
 
@@ -345,3 +355,19 @@ export const TELEMETRY_MAX_HOSTNAME_LENGTH = 255;
 export const TELEMETRY_MAX_AGENT_NAME_LENGTH = 300;
 export const TELEMETRY_MAX_MACHINE_ID_LENGTH = 128;
 export const TELEMETRY_MAX_PROCESS_NAME_LENGTH = 256;
+
+// Restarts
+/**
+ * A process that ran this long (or for `minUptime`, if that is longer) before it
+ * crashed counts as stable: its next crash starts a new count towards max-restarts.
+ * An app that crashes in a loop does not get this far, so it still runs into the limit.
+ */
+export const STABLE_UPTIME = 60_000;
+
+// Sticky sessions
+/** How long a connection may stay silent before its first request. Same as Node's `headersTimeout`. */
+export const STICKY_FIRST_DATA_TIMEOUT = 60_000;
+/** Open sessions reported by the workers. The least recently used ones are dropped. */
+export const STICKY_MAX_SESSIONS = 250_000;
+/** Ids sent by clients. A dropped id is still routed by its hash, to the same worker unless workers changed. */
+export const STICKY_MAX_PINNED = 50_000;

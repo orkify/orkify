@@ -1,5 +1,6 @@
 /* eslint-disable no-console */
 import { resolveApiBase } from '../api-base.js';
+import { parseAnimation, safeColor, safeUrl } from './safety.js';
 import { getStyles } from './styles.js';
 
 interface WidgetConfig {
@@ -58,14 +59,27 @@ interface LottieAPI {
   }): void;
 }
 
-// Lazy-load lottie-web only when a Lottie sticker is encountered
+// Lazy-load lottie-web only when a Lottie sticker is encountered. This has to be
+// the "light" build: the full one runs expressions from the animation with eval().
+const LOTTIE_SRC = 'https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie_light.min.js';
+const LOTTIE_INTEGRITY =
+  'sha512-Pe5arL9TnWlLgXT1VY0d50tfo6J9bh0qM7irYJuACQcGz7mbIahBXZmNeav+46mTQBtPY170Vi89KDa4kd4QVg==';
 let lottiePromise: null | Promise<LottieAPI> = null;
 function loadLottie(): Promise<LottieAPI> {
   if (!lottiePromise) {
     lottiePromise = new Promise((resolve, reject) => {
+      const global = window as unknown as Record<string, LottieAPI | undefined>;
+      const pageLottie = global.lottie; // the website may use its own build
       const script = document.createElement('script');
-      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie.min.js';
-      script.onload = () => resolve((window as unknown as Record<string, LottieAPI>).lottie);
+      script.src = LOTTIE_SRC;
+      script.integrity = LOTTIE_INTEGRITY;
+      script.crossOrigin = 'anonymous';
+      script.onload = () => {
+        const lottie = global.lottie;
+        if (pageLottie) global.lottie = pageLottie;
+        if (lottie && lottie !== pageLottie) resolve(lottie);
+        else reject(new Error('lottie-web is not available'));
+      };
       script.onerror = () => reject(new Error('Failed to load lottie-web'));
       document.head.appendChild(script);
     });
@@ -314,7 +328,9 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
 ];
 
 (function () {
-  let scriptTag = document.currentScript as HTMLScriptElement | null;
+  // An element named "currentScript" in the page would shadow the property
+  const current: unknown = document.currentScript;
+  let scriptTag = current instanceof HTMLScriptElement ? current : null;
   if (!scriptTag) {
     scriptTag = document.querySelector('script[data-widget-key]') as HTMLScriptElement | null;
   }
@@ -432,10 +448,11 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
     }
 
     function updatePresence(msg: ChatMessage) {
-      if (!msg.isBot || !msg.avatar) return;
+      const avatar = safeUrl(msg.avatar);
+      if (!msg.isBot || !avatar) return;
       const ts = new Date(msg.timestamp).getTime();
       if (lastAgent && ts < lastAgent.timestamp) return; // older message
-      lastAgent = { name: msg.author, avatar: msg.avatar, timestamp: ts };
+      lastAgent = { name: msg.author, avatar, timestamp: ts };
       renderPresence();
     }
 
@@ -538,7 +555,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       if (!config) return;
 
       const style = document.createElement('style');
-      style.textContent = getStyles(config.color);
+      style.textContent = getStyles(safeColor(config.color));
       shadow.appendChild(style);
 
       // Launcher button
@@ -675,8 +692,9 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       }
     }
 
-    function showLightbox(url: string) {
-      if (!lightboxEl) return;
+    function showLightbox(value: string) {
+      const url = safeUrl(value);
+      if (!lightboxEl || !url) return;
       const img = lightboxEl.querySelector('.orkify-lightbox-img') as HTMLImageElement;
       img.src = url;
       lightboxEl.classList.add('open');
@@ -898,14 +916,17 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
           if (!res.ok) return;
           const json = await res.json();
           const items = json?.data?.data ?? [];
-          const results: GifResult[] = items.map((item: Record<string, unknown>) => {
+          const results: GifResult[] = items.flatMap((item: Record<string, unknown>) => {
             const file = item.file as
               | Record<string, Record<string, { url: string; width: number; height: number }>>
               | undefined;
+            const url = safeUrl(file?.hd?.gif?.url ?? file?.md?.gif?.url);
+            const preview = safeUrl(file?.sm?.gif?.url ?? file?.xs?.gif?.url);
+            if (!url || !preview) return [];
             return {
               id: String(item.id),
-              url: file?.hd?.gif?.url ?? file?.md?.gif?.url ?? '',
-              preview: file?.sm?.gif?.url ?? file?.xs?.gif?.url ?? '',
+              url,
+              preview,
               width: file?.sm?.gif?.width ?? 220,
               height: file?.sm?.gif?.height ?? 220,
             };
@@ -1174,10 +1195,11 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       // For support messages: avatar sits outside the bubble
       let bubble: HTMLElement = wrapper;
       if (msg.isBot) {
-        if (msg.avatar) {
+        const avatar = safeUrl(msg.avatar);
+        if (avatar) {
           const avatarEl = document.createElement('img');
           avatarEl.className = 'orkify-msg-avatar';
-          avatarEl.src = msg.avatar;
+          avatarEl.src = avatar;
           avatarEl.alt = '';
           wrapper.appendChild(avatarEl);
         }
@@ -1198,6 +1220,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
 
       if (msg.attachments) {
         for (const att of msg.attachments) {
+          const url = safeUrl(att.url);
           if (att.contentType === 'application/json+lottie') {
             const container = document.createElement('div');
             container.className = 'orkify-msg-image orkify-lottie';
@@ -1209,25 +1232,24 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
             loadLottie()
               .then((lottie) => {
                 const base64 = att.url.split(',')[1];
-                const json = JSON.parse(atob(base64));
                 lottie.loadAnimation({
                   container,
                   renderer: 'svg',
                   loop: true,
                   autoplay: true,
-                  animationData: json,
+                  animationData: parseAnimation(atob(base64)),
                 });
               })
               .catch(() => {
                 container.textContent = '(sticker)';
               });
-          } else if (att.contentType.startsWith('image/')) {
+          } else if (url && att.contentType.startsWith('image/')) {
             const imgWrap = document.createElement('div');
             imgWrap.className = 'orkify-img-wrap';
 
             const img = document.createElement('img');
             img.className = 'orkify-msg-image';
-            img.src = att.url;
+            img.src = url;
             img.alt = att.filename;
             img.loading = 'lazy';
             img.addEventListener('load', scrollToBottom);
@@ -1241,7 +1263,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
             expandBtn.type = 'button';
             expandBtn.title = 'View full size';
             expandBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
-            expandBtn.addEventListener('click', () => showLightbox(att.url));
+            expandBtn.addEventListener('click', () => showLightbox(url));
 
             const dlBtn = document.createElement('button');
             dlBtn.className = 'orkify-img-btn';
@@ -1250,8 +1272,14 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
             dlBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
             dlBtn.addEventListener('click', async () => {
               try {
-                const res = await fetch(att.url);
-                const blob = await res.blob();
+                const res = await fetch(url);
+                const content = await res.blob();
+                // A browser that opens the file instead of saving it does so as this
+                // website: only as an image, or not at all
+                const isImage = /^image\/(?:png|jpeg|gif|webp)$/.test(content.type);
+                const blob = isImage
+                  ? content
+                  : new Blob([content], { type: 'application/octet-stream' });
                 const blobUrl = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = blobUrl;
@@ -1259,7 +1287,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
                 a.click();
                 URL.revokeObjectURL(blobUrl);
               } catch {
-                window.open(att.url, '_blank');
+                window.open(url, '_blank', 'noopener');
               }
             });
 
@@ -1270,7 +1298,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
           } else {
             const card = document.createElement('a');
             card.className = 'orkify-file-card';
-            card.href = att.url;
+            if (url) card.href = url;
             card.target = '_blank';
             card.rel = 'noopener';
 
@@ -1341,6 +1369,16 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
+    /**
+     * Who is writing. The hash proves the email that the host page set, so it is only
+     * sent together with that one, not with an address the visitor typed.
+     */
+    function visitorIdentity(): Record<string, string> {
+      const identity: Record<string, string> = { visitorName, visitorEmail };
+      if (visitorHash && visitorEmail === presetEmail) identity.visitorHash = visitorHash;
+      return identity;
+    }
+
     async function sendGif(url: string) {
       if (isSending) return;
       isSending = true;
@@ -1357,7 +1395,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const res = await fetch(`${baseUrl}/api/chat/send?widgetKey=${widgetKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ widgetKey, message: url, threadId, visitorName, visitorEmail }),
+          body: JSON.stringify({ widgetKey, message: url, threadId, ...visitorIdentity() }),
         });
 
         if (!res.ok) throw new Error('Send failed');
@@ -1384,7 +1422,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const res = await fetch(`${baseUrl}/api/chat/send?widgetKey=${widgetKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ widgetKey, message, threadId, visitorName, visitorEmail }),
+          body: JSON.stringify({ widgetKey, message, threadId, ...visitorIdentity() }),
         });
 
         if (!res.ok) throw new Error('Send failed');
@@ -1422,7 +1460,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const res = await fetch(`${baseUrl}/api/chat/send?widgetKey=${widgetKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ widgetKey, message, threadId, visitorName, visitorEmail }),
+          body: JSON.stringify({ widgetKey, message, threadId, ...visitorIdentity() }),
         });
 
         if (!res.ok) throw new Error('Send failed');
@@ -1449,8 +1487,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const form = new FormData();
         form.append('file', file);
         if (widgetKey) form.append('widgetKey', widgetKey);
-        form.append('visitorName', visitorName);
-        form.append('visitorEmail', visitorEmail);
+        for (const [name, value] of Object.entries(visitorIdentity())) form.append(name, value);
         if (threadId) form.append('threadId', threadId);
 
         const res = await fetch(`${baseUrl}/api/chat/upload?widgetKey=${widgetKey}`, {
@@ -1508,8 +1545,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const form = new FormData();
         form.append('file', file);
         if (widgetKey) form.append('widgetKey', widgetKey);
-        form.append('visitorName', visitorName);
-        form.append('visitorEmail', visitorEmail);
+        for (const [name, value] of Object.entries(visitorIdentity())) form.append(name, value);
         if (threadId) form.append('threadId', threadId);
 
         const res = await fetch(`${baseUrl}/api/chat/upload?widgetKey=${widgetKey}`, {
@@ -1543,7 +1579,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       }
 
       eventSource = new EventSource(
-        `${baseUrl}/api/chat/stream?widgetKey=${widgetKey}&threadId=${threadId}`
+        `${baseUrl}/api/chat/stream?widgetKey=${widgetKey}&threadId=${encodeURIComponent(threadId)}`
       );
 
       eventSource.onopen = () => {
@@ -1577,7 +1613,7 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
       if (!threadId) return;
       try {
         const res = await fetch(
-          `${baseUrl}/api/chat/history?widgetKey=${widgetKey}&threadId=${threadId}`
+          `${baseUrl}/api/chat/history?widgetKey=${widgetKey}&threadId=${encodeURIComponent(threadId)}`
         );
         if (!res.ok) {
           if (res.status === 404) {

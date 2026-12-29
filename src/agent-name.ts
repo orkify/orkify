@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { AGENT_NAME_FILE, ORKIFY_HOME, TELEMETRY_MAX_AGENT_NAME_LENGTH } from './constants.js';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from './private-files.js';
 import { truncate } from './truncate.js';
 
 let cached: string | undefined;
@@ -39,8 +40,8 @@ export function getAgentName(): string {
   // 3. Generate: hostname-6hex
   const name = `${hostname()}-${randomBytes(3).toString('hex')}`;
   try {
-    mkdirSync(ORKIFY_HOME, { recursive: true });
-    writeFileSync(AGENT_NAME_FILE, name + '\n', 'utf8');
+    mkdirPrivate(ORKIFY_HOME);
+    writeFileSync(AGENT_NAME_FILE, name + '\n', { encoding: 'utf8', mode: PRIVATE_FILE_MODE });
   } catch {
     // Best-effort persist — don't crash if write fails
   }

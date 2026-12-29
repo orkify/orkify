@@ -1,12 +1,24 @@
+import { text } from 'node:stream/consumers';
 import type { McpStartPayload, ProcessConfig } from '../types/index.js';
 import { IPCMessageType } from '../constants.js';
 import { DaemonClient } from '../ipc/DaemonClient.js';
 import { restoreDaemon } from '../ipc/restoreDaemon.js';
 import { waitForPidDead } from '../pid-file.js';
 
+/** The state to restore, as JSON. */
+async function readPayload(): Promise<string> {
+  const { ORKIFY_CRASH_RECOVERY: value } = process.env;
+  if (!value) process.exit(0);
+  // The new daemon only needs to know that crash recovery has started it
+  process.env.ORKIFY_CRASH_RECOVERY = '1';
+  // Up to 1.2.3 the daemon passed the state in the variable itself. Such a daemon
+  // can still be running after orkify was updated, and starts this new script.
+  if (value !== '1') return value;
+  return text(process.stdin);
+}
+
 async function main() {
-  const raw = process.env.ORKIFY_CRASH_RECOVERY;
-  if (!raw) process.exit(0);
+  const raw = await readPayload();
 
   const { env, configs, mcpOptions, daemonPid } = JSON.parse(raw) as {
     env: Record<string, string>;

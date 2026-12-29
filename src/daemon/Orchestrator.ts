@@ -24,6 +24,7 @@ import {
   KILL_TIMEOUT,
 } from '../constants.js';
 import { detectFramework } from '../detect/framework.js';
+import { printable } from '../sanitize.js';
 import { StateStore } from '../state/StateStore.js';
 import { GracefulManager } from './GracefulManager.js';
 import { ManagedProcess } from './ManagedProcess.js';
@@ -84,7 +85,21 @@ export class Orchestrator extends EventEmitter {
     };
   }
 
+  /** Create a process on request of a user. */
   async up(payload: UpPayload): Promise<ProcessInfo> {
+    const { name } = this.buildConfig(payload);
+    if (printable(name) !== name) {
+      throw new Error(`Process name contains control or invisible characters: ${printable(name)}`);
+    }
+    // Files are named after the process
+    if (/[/\\]/.test(name) || name === '.' || name === '..') {
+      throw new Error(`Process name must not be "." or ".." or contain "/" or "\\": ${name}`);
+    }
+    return this.start(payload);
+  }
+
+  /** Like `up`, but accepts any name: older versions allowed all characters. */
+  private async start(payload: UpPayload): Promise<ProcessInfo> {
     const config = this.buildConfig(payload);
     const { name } = config;
 
@@ -278,7 +293,7 @@ export class Orchestrator extends EventEmitter {
       }
 
       try {
-        const info = await this.up({
+        const info = await this.start({
           script: config.script,
           name: config.name,
           workers: config.workerCount,
@@ -404,7 +419,7 @@ export class Orchestrator extends EventEmitter {
       const existing = this.getProcessByName(config.name);
       if (!existing) {
         // New process
-        await this.up(payload);
+        await this.start(payload);
         result.started.push(config.name);
         continue;
       }
@@ -414,7 +429,7 @@ export class Orchestrator extends EventEmitter {
       const target = this.buildConfig(payload);
       if (this.needsRestart(existing, target)) {
         await this.delete(config.name);
-        await this.up(payload);
+        await this.start(payload);
         result.started.push(config.name);
       } else if (await this.reloadInto(existing, target)) {
         result.reloaded.push(config.name);
@@ -531,10 +546,9 @@ export class Orchestrator extends EventEmitter {
       }
     }
 
-    // Try parsing as number
-    const numId = parseInt(target, 10);
-    if (!isNaN(numId)) {
-      const container = this.processes.get(numId);
+    // Then as an id. "3d-app" is a name, not process 3.
+    if (/^\d+$/.test(target)) {
+      const container = this.processes.get(Number(target));
       if (container) {
         return [container];
       }
@@ -550,6 +564,11 @@ export class Orchestrator extends EventEmitter {
 
   getCronSecret(name: string): string | undefined {
     return this.getProcessByName(name)?.cronSecret;
+  }
+
+  /** Whether requests to the port of this process currently reach the process. */
+  isServing(name: string): boolean {
+    return this.getProcessByName(name)?.isServing() ?? false;
   }
 
   getProcessByName(name: string): ManagedProcess | undefined {

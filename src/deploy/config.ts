@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -153,45 +153,24 @@ export function collectGitMetadata(projectDir: string): {
   gitAuthor?: string;
   gitMessage?: string;
 } {
-  const meta: {
-    gitSha?: string;
-    gitBranch?: string;
-    gitAuthor?: string;
-    gitMessage?: string;
-  } = {};
+  /** Undefined when this is not a git repo, or git is not available. */
+  const git = (...args: string[]): string | undefined => {
+    try {
+      return execFileSync('git', args, { cwd: projectDir, encoding: 'utf-8' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
 
-  try {
-    meta.gitSha = execSync('git rev-parse HEAD', { cwd: projectDir, encoding: 'utf-8' }).trim();
-  } catch {
-    // Not a git repo
-  }
+  const gitSha = git('rev-parse', 'HEAD');
+  const gitBranch = git('branch', '--show-current');
+  const gitAuthor = git('log', '-1', '--format=%an');
+  const gitMessage = git('log', '-1', '--format=%s');
 
-  try {
-    meta.gitBranch = execSync('git branch --show-current', {
-      cwd: projectDir,
-      encoding: 'utf-8',
-    }).trim();
-  } catch {
-    // git not available
-  }
-
-  try {
-    meta.gitAuthor = execSync('git log -1 --format=%an', {
-      cwd: projectDir,
-      encoding: 'utf-8',
-    }).trim();
-  } catch {
-    // git not available
-  }
-
-  try {
-    meta.gitMessage = execSync('git log -1 --format=%s', {
-      cwd: projectDir,
-      encoding: 'utf-8',
-    }).trim();
-  } catch {
-    // git not available
-  }
-
-  return meta;
+  return {
+    ...(gitSha !== undefined && { gitSha }),
+    ...(gitBranch !== undefined && { gitBranch }),
+    ...(gitAuthor !== undefined && { gitAuthor }),
+    ...(gitMessage !== undefined && { gitMessage }),
+  };
 }

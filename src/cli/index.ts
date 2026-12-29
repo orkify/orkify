@@ -4,6 +4,7 @@ import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeHomePrivate } from '../private-files.js';
 import { autostartCommand } from './commands/autostart.js';
 import { crashTestCommand } from './commands/crash-test.js';
 import { daemonReloadCommand } from './commands/daemon-reload.js';
@@ -32,7 +33,9 @@ program
     JSON.parse(
       readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../package.json'), 'utf-8')
     ).version
-  );
+  )
+  // The daemon does this when it starts, but after an update it can still be the old one
+  .hook('preAction', () => void makeHomePrivate());
 
 program.addCommand(upCommand);
 program.addCommand(downCommand);

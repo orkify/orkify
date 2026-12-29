@@ -1,10 +1,12 @@
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stringify as stringifyYaml } from 'yaml';
+import type { ConfigStore } from '../../src/config/ConfigStore.js';
 import { MCP_TOKEN_PREFIX } from '../../src/constants.js';
 import {
   appendKeyToConfig,
@@ -13,6 +15,8 @@ import {
   loadMcpConfig,
   LocalConfigVerifier,
   normalizeIp,
+  parseIpEntry,
+  RemoteConfigVerifier,
   TOOL_NAMES,
   warnIfConfigInsecure,
 } from '../../src/mcp/auth.js';
@@ -310,6 +314,142 @@ describe('appendKeyToConfig', () => {
     expect(config.keys[0].name).toBe('key-1');
     expect(config.keys[1].name).toBe('key-2');
   });
+
+  it('refuses a name that is already in use and leaves the file alone', () => {
+    const configPath = join(tmpDir, 'duplicate.yml');
+    appendKeyToConfig({ name: 'default', token: generateToken(), tools: ['list'] }, configPath);
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(() =>
+      appendKeyToConfig({ name: 'default', token: generateToken(), tools: ['*'] }, configPath)
+    ).toThrow('already exists');
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('creates a private directory and file', () => {
+    const dir = join(tmpDir, 'home', '.orkify');
+    const configPath = join(dir, 'mcp.yml');
+    const umask = process.umask(0o002);
+    try {
+      appendKeyToConfig({ name: 'first', token: generateToken(), tools: ['*'] }, configPath);
+    } finally {
+      process.umask(umask);
+    }
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(configPath).mode & 0o777).toBe(0o600);
+  });
+
+  it.each([
+    ['is not YAML', (yaml: string) => `${yaml}  broken: [\n`],
+    ['has a mistake in a key', (yaml: string) => yaml.replace('tools:', 'tool:')],
+    ['is something else', (yaml: string) => JSON.stringify(yaml)],
+  ])('refuses a file that %s and leaves it alone', (_, damage) => {
+    const configPath = join(tmpDir, 'damaged.yml');
+    const token = generateToken();
+    const damaged = damage(stringifyYaml({ keys: [{ name: 'old', token, tools: ['list'] }] }));
+    writeFileSync(configPath, damaged);
+
+    let message = '';
+    try {
+      appendKeyToConfig({ name: 'new', token: generateToken(), tools: ['*'] }, configPath);
+    } catch (err) {
+      ({ message } = err as Error);
+    }
+    expect(message).toContain(`${configPath} cannot be read and was not changed`);
+    expect(message).not.toContain(token);
+    expect(readFileSync(configPath, 'utf8')).toBe(damaged);
+  });
+
+  it.each(['', '# no keys yet\n'])('accepts a file without content: %j', (content) => {
+    const configPath = join(tmpDir, 'empty.yml');
+    writeFileSync(configPath, content);
+    appendKeyToConfig({ name: 'first', token: generateToken(), tools: ['*'] }, configPath);
+    expect(loadMcpConfig(configPath).keys.map((k) => k.name)).toEqual(['first']);
+  });
+
+  it('keeps the host and origin settings of the file', () => {
+    const configPath = join(tmpDir, 'settings.yml');
+    const settings = { allowedHosts: ['mcp.test'], allowedOrigins: ['https://app.test'] };
+    writeFileSync(configPath, stringifyYaml({ ...settings, keys: [] }));
+    appendKeyToConfig({ name: 'key', token: generateToken(), tools: ['*'] }, configPath);
+
+    expect(loadMcpConfig(configPath)).toMatchObject(settings);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rules belong to the token
+// ---------------------------------------------------------------------------
+describe('keys with the same name', () => {
+  const open = { name: 'default', token: `${MCP_TOKEN_PREFIX}${'0a'.repeat(24)}`, tools: ['*'] };
+  const restricted = {
+    name: 'default',
+    token: `${MCP_TOKEN_PREFIX}${'0b'.repeat(24)}`,
+    tools: ['list'],
+    allowedIps: ['10.99.0.0/16'],
+  };
+
+  /** Both verifiers, loaded with the same keys. */
+  function verifiers(keys: Array<typeof open & { allowedIps?: string[] }>) {
+    const configPath = join(tmpDir, 'same-name.yml');
+    writeFileSync(configPath, stringifyYaml({ keys }));
+    const remoteKeys = keys.map((key) => ({
+      name: key.name,
+      key_hash: createHash('sha256').update(key.token).digest('hex'),
+      tools: key.tools,
+      allowed_ips: key.allowedIps ?? [],
+    }));
+    const store = { getMcpConfig: () => ({ enabled: true, keys: remoteKeys }) };
+    return [
+      new LocalConfigVerifier(configPath),
+      new RemoteConfigVerifier(store as unknown as ConfigStore),
+    ];
+  }
+
+  it.each([
+    ['open key first', [open, restricted]],
+    ['restricted key first', [restricted, open]],
+  ])('each token keeps its own rules (%s)', async (_order, keys) => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const verifier of verifiers(keys)) {
+      const openInfo = await verifier.verifyAccessToken(open.token);
+      expect(openInfo.scopes).toEqual(['*']);
+      expect(isIpAllowed('127.0.0.1', openInfo.extra?.allowedIps as string[])).toBe(true);
+
+      const info = await verifier.verifyAccessToken(restricted.token);
+      expect(info.scopes).toEqual(['list']);
+      expect(info.extra?.allowedIps).toEqual(['10.99.0.0/16']);
+    }
+    expect(spy.mock.calls.flat().join()).toContain('more than one key named "default"');
+    spy.mockRestore();
+  });
+
+  it('refuses a token that is listed twice with different rules', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const verifier of verifiers([open, { ...restricted, token: open.token }])) {
+      await expect(verifier.verifyAccessToken(open.token)).rejects.toThrow('more than once');
+    }
+    for (const verifier of verifiers([open, { ...open }])) {
+      expect((await verifier.verifyAccessToken(open.token)).scopes).toEqual(['*']);
+    }
+    spy.mockRestore();
+  });
+});
+
+describe('parseIpEntry', () => {
+  it('accepts addresses and CIDR ranges', () => {
+    expect(parseIpEntry('10.0.0.1')).toEqual({ address: '10.0.0.1' });
+    expect(parseIpEntry('10.0.0.0/8')).toEqual({ address: '10.0.0.0', prefix: 8 });
+    expect(parseIpEntry('fd00::/8')).toEqual({ address: 'fd00::', prefix: 8 });
+  });
+
+  it.each(['', 'example.test', '10.0.0.0/', '10.0.0.0/33', '10.0.0.0/x', '10.0.0.0/8/8', '::/129'])(
+    'refuses %j, which then matches no address',
+    (entry) => {
+      expect(parseIpEntry(entry)).toBeNull();
+      expect(isIpAllowed('127.0.0.1', [entry])).toBe(false);
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -2,13 +2,14 @@ import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/p
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, watchFile, writeFileSync } from 'node:fs';
-import { BlockList, isIPv4 } from 'node:net';
+import { existsSync, readFileSync, statSync, watchFile, writeFileSync } from 'node:fs';
+import { BlockList, isIP, isIPv4 } from 'node:net';
 import { dirname } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 import type { ConfigStore } from '../config/ConfigStore.js';
 import { MCP_CONFIG_FILE, MCP_TOKEN_PREFIX } from '../constants.js';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
 
 /**
  * Valid MCP tool names — kept in sync with tools registered in server.ts.
@@ -38,6 +39,10 @@ const mcpKeySchema = z.object({
 
 const mcpConfigSchema = z.object({
   keys: z.array(mcpKeySchema).default([]),
+  /** Host names clients use to reach the HTTP server, e.g. behind a reverse proxy. */
+  allowedHosts: z.array(z.string()).optional(),
+  /** Browser origins that may call the HTTP server, in addition to `--cors`. */
+  allowedOrigins: z.array(z.string()).optional(),
 });
 
 export type McpConfig = z.infer<typeof mcpConfigSchema>;
@@ -57,7 +62,7 @@ export function loadMcpConfig(configPath: string = MCP_CONFIG_FILE): McpConfig {
   let raw: unknown;
   try {
     const content = readFileSync(configPath, 'utf8');
-    raw = parseYaml(content);
+    raw = parseYaml(content) ?? {}; // an empty file has no keys
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       const empty = { keys: [] };
@@ -68,6 +73,13 @@ export function loadMcpConfig(configPath: string = MCP_CONFIG_FILE): McpConfig {
   }
 
   const config = mcpConfigSchema.parse(raw);
+  const names = config.keys.map((k) => k.name);
+  for (const name of new Set(names.filter((n, i) => names.indexOf(n) !== i))) {
+    console.error(
+      `Warning: ${configPath} has more than one key named "${name}". ` +
+        'Each key keeps its own tools and allowedIps; rename them to tell them apart.'
+    );
+  }
   if (configPath === MCP_CONFIG_FILE) cachedConfig = config;
   return config;
 }
@@ -93,6 +105,45 @@ export function startConfigWatcher(): void {
   });
 }
 
+interface KeyRules {
+  name: string;
+  tools: string[];
+  allowedIps?: string[];
+}
+
+/**
+ * Turn the keys a token matched into its auth context. Everything a request may do
+ * comes from here, so it always belongs to the presented token, never to another
+ * key with the same name.
+ */
+function authInfoForToken(token: string, matches: KeyRules[]): AuthInfo {
+  if (matches.length === 0) throw new InvalidTokenError('Invalid or unknown token');
+
+  const [key] = matches;
+  const rules = ({ tools, allowedIps }: KeyRules) => JSON.stringify([tools, allowedIps ?? []]);
+  if (matches.some((other) => rules(other) !== rules(key))) {
+    console.error(
+      `MCP key "${key.name}" refused: its token is configured more than once with different rules`
+    );
+    throw new InvalidTokenError('Token is configured more than once with different rules');
+  }
+
+  return {
+    token,
+    clientId: key.name,
+    scopes: key.tools,
+    // Static tokens don't expire — this satisfies the AuthInfo interface.
+    expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+    extra: { allowedIps: key.allowedIps },
+  };
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
 /**
  * Token verifier that reads keys from the local YAML config.
  * Implements the MCP SDK's OAuthTokenVerifier interface.
@@ -105,23 +156,11 @@ export class LocalConfigVerifier implements OAuthTokenVerifier {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const config = loadMcpConfig(this.configPath);
-    const tokenBuf = Buffer.from(token);
-
-    for (const key of config.keys) {
-      const keyBuf = Buffer.from(key.token);
-      if (tokenBuf.length === keyBuf.length && timingSafeEqual(tokenBuf, keyBuf)) {
-        return {
-          token,
-          clientId: key.name,
-          scopes: key.tools,
-          // Static local tokens don't expire — this satisfies the AuthInfo interface.
-          expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
-        };
-      }
-    }
-
-    throw new InvalidTokenError('Invalid or unknown token');
+    const { keys } = loadMcpConfig(this.configPath);
+    return authInfoForToken(
+      token,
+      keys.filter((key) => timingSafeStringEqual(token, key.token))
+    );
   }
 }
 
@@ -134,32 +173,11 @@ export class RemoteConfigVerifier implements OAuthTokenVerifier {
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const hash = createHash('sha256').update(token).digest('hex');
-    const hashBuf = Buffer.from(hash);
-    const mcpConfig = this.configStore.getMcpConfig();
-
-    for (const key of mcpConfig.keys) {
-      const keyBuf = Buffer.from(key.key_hash);
-      if (hashBuf.length === keyBuf.length && timingSafeEqual(hashBuf, keyBuf)) {
-        return {
-          token,
-          clientId: key.name,
-          scopes: key.tools,
-          expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
-        };
-      }
-    }
-    throw new InvalidTokenError('Invalid or unknown token');
-  }
-
-  getAllowedIpsForToken(token: string): string[] | undefined {
-    const hash = createHash('sha256').update(token).digest('hex');
-    const mcpConfig = this.configStore.getMcpConfig();
-    for (const key of mcpConfig.keys) {
-      if (hash === key.key_hash) {
-        return key.allowed_ips.length > 0 ? key.allowed_ips : undefined;
-      }
-    }
-    return undefined;
+    const matches = this.configStore
+      .getMcpConfig()
+      .keys.filter((key) => timingSafeStringEqual(hash, key.key_hash))
+      .map(({ name, tools, allowed_ips }) => ({ name, tools, allowedIps: allowed_ips }));
+    return authInfoForToken(token, matches);
   }
 }
 
@@ -173,28 +191,35 @@ export function generateToken(): string {
 /**
  * Append a new key to the MCP config file.
  * Creates the file with 0o600 permissions if it doesn't exist.
+ * Throws if a key with the same name exists, or if the existing file cannot be read.
  */
 export function appendKeyToConfig(key: McpKey, configPath: string = MCP_CONFIG_FILE): void {
-  const dir = dirname(configPath);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
+  mkdirPrivate(dirname(configPath));
 
   let config: McpConfig;
   try {
     config = loadMcpConfig(configPath);
   } catch (err) {
-    console.error('Failed to load MCP config, starting fresh:', (err as Error).message);
-    config = { keys: [] };
+    // Writing the file now would lose the keys that are in it. Only the first line of
+    // the YAML error: the lines after it quote the file, which contains tokens.
+    const reason =
+      err instanceof z.ZodError ? z.prettifyError(err) : (err as Error).message.split('\n')[0];
+    throw new Error(
+      `${configPath} cannot be read and was not changed. Repair it or move it away, then try again.\n${reason}`,
+      { cause: err }
+    );
   }
 
+  if (config.keys.some((k) => k.name === key.name)) {
+    throw new Error(`A key named "${key.name}" already exists. Choose another name with --name.`);
+  }
   config.keys.push(key);
 
   const yaml = stringifyYaml(config);
 
   if (!existsSync(configPath)) {
     // Create with restrictive permissions (owner-only)
-    writeFileSync(configPath, yaml, { mode: 0o600 });
+    writeFileSync(configPath, yaml, { mode: PRIVATE_FILE_MODE });
   } else {
     writeFileSync(configPath, yaml);
   }
@@ -236,9 +261,22 @@ export function normalizeIp(ip: string): string {
   return ip;
 }
 
+/** Split an allowlist entry (an IP address or a CIDR range). Null if it is neither. */
+export function parseIpEntry(entry: string): null | { address: string; prefix?: number } {
+  const [address, bits, ...rest] = entry.split('/');
+  const family = isIP(address);
+  if (!family || rest.length > 0) return null;
+  if (bits === undefined) return { address };
+
+  const prefix = Number(bits);
+  if (!/^\d+$/.test(bits) || prefix > (family === 4 ? 32 : 128)) return null;
+  return { address, prefix };
+}
+
 /**
  * Check if a client IP is allowed by the key's `allowedIps` list.
  * Returns `true` if `allowedIps` is absent or empty (all IPs allowed).
+ * Entries that are not an IP or CIDR range match nothing.
  * Uses Node.js `BlockList` as an allowlist — `check()` returns `true` for listed IPs.
  */
 export function isIpAllowed(clientIp: string, allowedIps?: string[]): boolean {
@@ -248,24 +286,13 @@ export function isIpAllowed(clientIp: string, allowedIps?: string[]): boolean {
   const list = new BlockList();
 
   for (const entry of allowedIps) {
-    if (entry.includes('/')) {
-      const [prefix, bits] = entry.split('/');
-      const type = isIPv4(prefix) ? 'ipv4' : 'ipv6';
-      list.addSubnet(prefix, Number(bits), type);
-    } else {
-      const type = isIPv4(entry) ? 'ipv4' : 'ipv6';
-      list.addAddress(entry, type);
-    }
+    const parsed = parseIpEntry(entry);
+    if (!parsed) continue;
+    const type = isIPv4(parsed.address) ? 'ipv4' : 'ipv6';
+    if (parsed.prefix === undefined) list.addAddress(parsed.address, type);
+    else list.addSubnet(parsed.address, parsed.prefix, type);
   }
 
   const type = isIPv4(normalized) ? 'ipv4' : 'ipv6';
   return list.check(normalized, type);
-}
-
-/**
- * Look up a key by name from the config.
- */
-export function findKeyByName(name: string, configPath?: string): McpKey | undefined {
-  const config = configPath ? loadMcpConfig(configPath) : loadMcpConfig();
-  return config.keys.find((k) => k.name === name);
 }

@@ -5,7 +5,7 @@ import type { ConfigStore } from '../config/ConfigStore.js';
 import type { Orchestrator } from '../daemon/Orchestrator.js';
 import type {
   DeployStatus,
-  ProjectConfig,
+  SourceContextFrame,
   TelemetryConfig,
   TelemetryErrorEvent,
   TelemetryEvent,
@@ -16,6 +16,7 @@ import type {
   TelemetryPayload,
 } from '../types/index.js';
 import { getAgentName } from '../agent-name.js';
+import { parseIngestResponse } from '../config/remote-schema.js';
 import {
   TELEMETRY_FLUSH_TIMEOUT,
   TELEMETRY_LOG_FLUSH_MAX_LINES,
@@ -37,8 +38,22 @@ import { truncate } from '../truncate.js';
 import { fitPayloadToBudget } from './payload-budget.js';
 import { limitPayload, type TelemetryBatch } from './payload-limits.js';
 
+interface CapturedError {
+  processName: string;
+  workerId: number;
+  error: Record<string, unknown>;
+}
+
 /** Statuses meaning "this exact body is unacceptable" — retrying it can never succeed. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
+
+/** Keep only the positions. The fields stay, because the server expects them. */
+function withoutSourceLines(frames: null | SourceContextFrame[]): null | SourceContextFrame[] {
+  if (!Array.isArray(frames)) return null;
+  return frames.map(({ file, line, column }) => {
+    return { file, line, column, pre: [], target: '', post: [] };
+  });
+}
 
 export class TelemetryReporter extends EventEmitter {
   private config: TelemetryConfig;
@@ -53,6 +68,8 @@ export class TelemetryReporter extends EventEmitter {
   private hostName: string;
   private agentName: string;
   private machineId: null | string;
+  /** Whether errors are sent with the source lines around each frame. */
+  private sendSourceLines: boolean;
   private hostInfo: TelemetryHostInfo;
   private _deployStatus: DeployStatus | null = null;
   private configStore: ConfigStore | null;
@@ -62,6 +79,7 @@ export class TelemetryReporter extends EventEmitter {
   private subscriptionInactiveStreak = false;
   private payloadRejectedStreak = false;
   private limitExceededStreak = false;
+  private invalidResponseStreak = false;
   /** Previous cumulative cache counters per worker — keyed by "processName:workerId" */
   private prevCacheCounters = new Map<string, { hits: number; misses: number }>();
 
@@ -80,6 +98,7 @@ export class TelemetryReporter extends EventEmitter {
     this.agentName = getAgentName();
     const machineId = getMachineId();
     this.machineId = machineId && truncate(machineId, TELEMETRY_MAX_MACHINE_ID_LENGTH);
+    this.sendSourceLines = !/^(?:0|false|off)$/i.test(process.env.ORKIFY_SOURCE_CONTEXT ?? '');
     this.hostInfo = {
       os: platform(),
       arch: arch(),
@@ -92,7 +111,7 @@ export class TelemetryReporter extends EventEmitter {
   start(): void {
     this.bindEvents();
     this.timer = setInterval(() => {
-      void this.collectAndFlush();
+      this.flush();
     }, TELEMETRY_METRICS_INTERVAL);
     this.timer.unref();
   }
@@ -223,63 +242,69 @@ export class TelemetryReporter extends EventEmitter {
       }
     );
 
-    this.orchestrator.on(
-      'worker:error:captured',
-      (data: { processName: string; workerId: number; error: Record<string, unknown> }) => {
-        const err = data.error;
-        const lastLogs = this.getWorkerLogs(data.processName, data.workerId);
-        const message = (err.message as string) || '';
-        const errorEvent: TelemetryErrorEvent = {
-          processName: data.processName,
-          workerId: data.workerId,
-          timestamp: (err.timestamp as number) || Date.now(),
-          errorType: err.errorType as TelemetryErrorEvent['errorType'],
-          name: (err.name as string) || 'Error',
-          message,
-          stack: (err.stack as string) || '',
-          fingerprint: (err.fingerprint as string) || '',
-          sourceContext: (err.sourceContext as TelemetryErrorEvent['sourceContext']) || null,
-          topFrame: (err.topFrame as TelemetryErrorEvent['topFrame']) || null,
-          diagnostics: (err.diagnostics as TelemetryErrorEvent['diagnostics']) || null,
-          nodeVersion: (err.nodeVersion as string) || '',
-          pid: (err.pid as number) || 0,
-          lastLogs,
-          url: (err.url as string) || undefined,
-          userAgent: (err.userAgent as string) || undefined,
-        };
-
-        // Resolve source maps for bundled/minified code
-        const originalTopFrame = errorEvent.topFrame;
-        const resolved = resolveSourceMaps(errorEvent.sourceContext, errorEvent.topFrame);
-        errorEvent.sourceContext = resolved.sourceContext;
-        errorEvent.topFrame = resolved.topFrame;
-        errorEvent.resolved = resolved.resolved;
-
-        // Compute stable fingerprint: prefer source map function name, fall back to raw stack
-        let functionName: null | string = resolved.resolvedFunctionName;
-        if (!functionName && originalTopFrame) {
-          functionName = parseFunctionName(
-            errorEvent.stack,
-            originalTopFrame.file,
-            originalTopFrame.line
-          );
-        }
-        const effectiveTop = errorEvent.topFrame;
-        errorEvent.fingerprint = computeFingerprint({
-          errorName: errorEvent.name,
-          message,
-          file: effectiveTop?.file ?? '',
-          line: effectiveTop?.line ?? 0,
-          functionName,
-        });
-
-        this.errors.push(errorEvent);
-
-        if (this.errors.length >= TELEMETRY_MAX_BATCH_SIZE) {
-          void this.collectAndFlush();
-        }
+    this.orchestrator.on('worker:error:captured', (data: CapturedError) => {
+      try {
+        this.addError(data);
+      } catch (err) {
+        // The fields come from the app, or from a browser in between. Whatever is
+        // wrong with them must not end the daemon.
+        console.error(`Ignored an invalid error report: ${(err as Error).message}`);
       }
-    );
+      if (this.errors.length >= TELEMETRY_MAX_BATCH_SIZE) this.flush();
+    });
+  }
+
+  private addError(data: CapturedError): void {
+    const err = data.error;
+    const lastLogs = this.getWorkerLogs(data.processName, data.workerId);
+    const message = (err.message as string) || '';
+    const errorEvent: TelemetryErrorEvent = {
+      processName: data.processName,
+      workerId: data.workerId,
+      timestamp: (err.timestamp as number) || Date.now(),
+      errorType: err.errorType as TelemetryErrorEvent['errorType'],
+      name: (err.name as string) || 'Error',
+      message,
+      stack: (err.stack as string) || '',
+      fingerprint: (err.fingerprint as string) || '',
+      sourceContext: (err.sourceContext as TelemetryErrorEvent['sourceContext']) || null,
+      topFrame: (err.topFrame as TelemetryErrorEvent['topFrame']) || null,
+      diagnostics: (err.diagnostics as TelemetryErrorEvent['diagnostics']) || null,
+      nodeVersion: (err.nodeVersion as string) || '',
+      pid: (err.pid as number) || 0,
+      lastLogs,
+      url: (err.url as string) || undefined,
+      userAgent: (err.userAgent as string) || undefined,
+    };
+
+    // Resolve source maps for bundled/minified code
+    const originalTopFrame = errorEvent.topFrame;
+    const resolved = resolveSourceMaps(errorEvent.sourceContext, errorEvent.topFrame);
+    errorEvent.sourceContext = this.sendSourceLines
+      ? resolved.sourceContext
+      : withoutSourceLines(resolved.sourceContext);
+    errorEvent.topFrame = resolved.topFrame;
+    errorEvent.resolved = resolved.resolved;
+
+    // Compute stable fingerprint: prefer source map function name, fall back to raw stack
+    let functionName: null | string = resolved.resolvedFunctionName;
+    if (!functionName && originalTopFrame) {
+      functionName = parseFunctionName(
+        errorEvent.stack,
+        originalTopFrame.file,
+        originalTopFrame.line
+      );
+    }
+    const effectiveTop = errorEvent.topFrame;
+    errorEvent.fingerprint = computeFingerprint({
+      errorName: errorEvent.name,
+      message,
+      file: effectiveTop?.file ?? '',
+      line: effectiveTop?.line ?? 0,
+      functionName,
+    });
+
+    this.errors.push(errorEvent);
   }
 
   /**
@@ -318,7 +343,7 @@ export class TelemetryReporter extends EventEmitter {
     });
 
     if (this.events.length >= TELEMETRY_MAX_BATCH_SIZE) {
-      void this.collectAndFlush();
+      this.flush();
     }
   }
 
@@ -332,6 +357,13 @@ export class TelemetryReporter extends EventEmitter {
 
   setMcpCapable(v: boolean): void {
     this.mcpCapable = v;
+  }
+
+  /** For callers that cannot wait: a rejection nobody handles would end the daemon. */
+  private flush(): void {
+    this.collectAndFlush().catch((err: Error) => {
+      console.error('Telemetry flush error:', err.message);
+    });
   }
 
   private async collectAndFlush(): Promise<void> {
@@ -538,44 +570,53 @@ export class TelemetryReporter extends EventEmitter {
         this.warnLimitExceeded(dropped, shortened);
         this.rateLimitedStreak = false;
         this.payloadRejectedStreak = false;
-        // Parse response for pending commands and config sync
+        // The telemetry has arrived: from here on nothing may count as a failed send
         try {
-          const responseBody = (await response.json()) as {
-            ok?: boolean;
-            has_commands?: boolean;
-            config_hash?: string;
-            config?: ProjectConfig;
-            subscription_inactive?: boolean;
-          };
-          if (responseBody.has_commands) {
-            this.emit('commands:pending');
-          }
-          if (responseBody.config && responseBody.config_hash) {
-            this.configStore?.update(responseBody.config, responseBody.config_hash);
-          }
-          // The server accepts (200) but discards telemetry when the dashboard
-          // subscription/trial is inactive. Warn ONCE per streak — the flush runs
-          // every ~10s, so an un-deduped warning would spam the operator's logs.
-          // Warn locally (not a telemetry event — that would be discarded too).
-          if (responseBody.subscription_inactive) {
-            if (!this.subscriptionInactiveStreak) {
-              this.subscriptionInactiveStreak = true;
-              console.warn(
-                'orkify dashboard paused: your plan/trial is inactive, so new telemetry is not being stored. ' +
-                  'Pick a plan to resume — your existing data is safe.'
-              );
-            }
-          } else {
-            this.subscriptionInactiveStreak = false;
-          }
-        } catch {
-          // Ignore JSON parse errors on response
+          this.applyResponse(await response.json());
+        } catch (err) {
+          this.warnInvalidResponse([err instanceof Error ? err.message : String(err)]);
         }
       }
     } catch (err) {
       console.error('Telemetry flush error:', err instanceof Error ? err.message : err);
       this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow, sent), shortened);
     }
+  }
+
+  /** Act on what the server sent back: pending commands, config sync, notices. */
+  private applyResponse(body: unknown): void {
+    const response = parseIngestResponse(body);
+    this.warnInvalidResponse(response ? response.problems : ['response']);
+    if (!response) return;
+
+    if (response.hasCommands) {
+      this.emit('commands:pending');
+    }
+    if (response.update) {
+      this.configStore?.update(response.update.config, response.update.hash);
+    }
+
+    // The server accepts (200) but discards telemetry when the dashboard
+    // subscription/trial is inactive. Warn ONCE per streak — the flush runs
+    // every ~10s, so an un-deduped warning would spam the operator's logs.
+    // Warn locally (not a telemetry event — that would be discarded too).
+    if (response.subscriptionInactive && !this.subscriptionInactiveStreak) {
+      console.warn(
+        'orkify dashboard paused: your plan/trial is inactive, so new telemetry is not being stored. ' +
+          'Pick a plan to resume — your existing data is safe.'
+      );
+    }
+    this.subscriptionInactiveStreak = response.subscriptionInactive;
+  }
+
+  /** Warn once per streak; the streak ends with the first response that is fully valid. */
+  private warnInvalidResponse(problems: string[]): void {
+    if (problems.length > 0 && !this.invalidResponseStreak) {
+      console.warn(
+        `The dashboard sent data this version of orkify does not understand — ignored: ${problems.join(', ')}.`
+      );
+    }
+    this.invalidResponseStreak = problems.length > 0;
   }
 
   /**

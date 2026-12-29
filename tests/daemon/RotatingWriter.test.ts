@@ -56,6 +56,20 @@ describe('RotatingWriter', () => {
     return Buffer.concat(chunks).toString();
   }
 
+  it.skipIf(process.platform === 'win32')('only the owner can read logs and archives', async () => {
+    const dir = join(tempDir, 'logs');
+    const writer = new RotatingWriter(join(dir, 'app.log'), 10, 5);
+    writer.write('more than ten bytes');
+    writer.write('next file');
+    await writer.drain();
+    writer.end();
+
+    const files = readdirSync(dir);
+    expect(files.some((name) => name.endsWith('.gz'))).toBe(true);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    for (const name of files) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+  });
+
   it('writes data to file correctly', () => {
     const filePath = logPath();
     const writer = new RotatingWriter(filePath, 1024 * 1024, 5);

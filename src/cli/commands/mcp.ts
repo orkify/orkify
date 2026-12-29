@@ -6,12 +6,18 @@ import { daemonClient } from '../../ipc/DaemonClient.js';
 import {
   appendKeyToConfig,
   generateToken,
-  loadMcpConfig,
   type McpKey,
+  parseIpEntry,
   TOOL_NAMES,
   warnIfConfigInsecure,
 } from '../../mcp/auth.js';
 import { startMcpServer } from '../../mcp/server.js';
+import { printableMessage } from '../../sanitize.js';
+
+/** An empty value stays an (invalid) entry: it must not turn a restriction into "all". */
+function splitList(value: string | undefined): string[] | undefined {
+  return value?.split(',').map((entry) => entry.trim());
+}
 
 export const mcpCommand = new Command('mcp')
   .description('Start MCP server for AI tool integration (e.g., Claude Code)')
@@ -46,7 +52,7 @@ export const mcpCommand = new Command('mcp')
         const response = await daemonClient.request(IPCMessageType.MCP_START, payload);
 
         if (!response.success) {
-          console.error(chalk.red(`✗ ${response.error}`));
+          console.error(chalk.red(`✗ ${printableMessage(response.error)}`));
           process.exit(1);
         }
 
@@ -93,7 +99,7 @@ mcpCommand
       const response = await daemonClient.request(IPCMessageType.MCP_STOP);
 
       if (!response.success) {
-        console.error(chalk.red(`✗ ${response.error}`));
+        console.error(chalk.red(`✗ ${printableMessage(response.error)}`));
         process.exit(1);
       }
 
@@ -104,7 +110,7 @@ mcpCommand
         console.log(chalk.yellow('MCP HTTP server is not running'));
       }
     } catch (err) {
-      console.error(chalk.red(`✗ ${(err as Error).message}`));
+      console.error(chalk.red(`✗ ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();
@@ -119,7 +125,7 @@ mcpCommand
       const response = await daemonClient.request(IPCMessageType.MCP_STATUS);
 
       if (!response.success) {
-        console.error(chalk.red(`✗ ${response.error}`));
+        console.error(chalk.red(`✗ ${printableMessage(response.error)}`));
         process.exit(1);
       }
 
@@ -135,7 +141,7 @@ mcpCommand
         console.log('MCP HTTP server is not running');
       }
     } catch (err) {
-      console.error(chalk.red(`✗ ${(err as Error).message}`));
+      console.error(chalk.red(`✗ ${printableMessage((err as Error).message)}`));
       process.exit(1);
     } finally {
       daemonClient.disconnect();
@@ -149,7 +155,7 @@ mcpCommand
   .option('--tools <tools>', 'Comma-separated list of allowed tools (default: all)')
   .option('--allowed-ips <ips>', 'Comma-separated list of allowed IPs or CIDRs')
   .action((opts) => {
-    const tools: string[] = opts.tools ? opts.tools.split(',').map((t: string) => t.trim()) : ['*'];
+    const tools: string[] = splitList(opts.tools) ?? ['*'];
 
     // Validate tool names (skip wildcard)
     for (const tool of tools) {
@@ -159,26 +165,25 @@ mcpCommand
       }
     }
 
-    // Warn about duplicate names
-    try {
-      const existing = loadMcpConfig();
-      if (existing.keys.some((k) => k.name === opts.name)) {
-        console.error(
-          `Warning: a key named "${opts.name}" already exists — creating a second entry`
-        );
+    const allowedIps = splitList(opts.allowedIps);
+    for (const entry of allowedIps ?? []) {
+      if (!parseIpEntry(entry)) {
+        console.error(`Invalid IP address or CIDR range: "${entry}"`);
+        process.exit(1);
       }
-    } catch {
-      // Config unreadable — appendKeyToConfig will handle it
     }
 
     const token = generateToken();
     const key: McpKey = { name: opts.name, token, tools };
 
-    if (opts.allowedIps) {
-      key.allowedIps = opts.allowedIps.split(',').map((ip: string) => ip.trim());
-    }
+    if (allowedIps) key.allowedIps = allowedIps;
 
-    appendKeyToConfig(key);
+    try {
+      appendKeyToConfig(key);
+    } catch (err) {
+      console.error(chalk.red(`✗ ${printableMessage((err as Error).message)}`));
+      process.exit(1);
+    }
 
     // Print token to stdout for piping; info to stderr
     const extras = key.allowedIps ? `, allowedIps: ${key.allowedIps.join(', ')}` : '';

@@ -2,7 +2,7 @@ import { execSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { connect } from 'node:net';
 import { platform } from 'node:os';
-import type { IPCResponse, ProcessInfo } from '../types/index.js';
+import type { IPCMessage, IPCResponse, ProcessInfo } from '../types/index.js';
 import { IPC_CONNECT_TIMEOUT, IPC_RESPONSE_TIMEOUT, IPCMessageType } from '../constants.js';
 import { createMessageParser, createRequest, serialize } from './protocol.js';
 
@@ -141,12 +141,20 @@ async function getProcessListFromSocket(
       socket.write(serialize(request));
 
       socket.on('data', (chunk) => {
-        const messages = messageParser(chunk);
+        let messages: IPCMessage[];
+        try {
+          messages = messageParser(chunk);
+        } catch (err) {
+          clearTimeout(responseTimeout);
+          socket.destroy();
+          resolve({ error: (err as Error).message });
+          return;
+        }
         for (const message of messages) {
           clearTimeout(responseTimeout);
           const response = message as IPCResponse;
           socket.end();
-          if (response.success) {
+          if (response.success && Array.isArray(response.data)) {
             resolve({ processes: response.data as ProcessInfo[] });
           } else {
             resolve({ error: response.error || 'Unknown error' });
