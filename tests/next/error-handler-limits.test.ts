@@ -8,7 +8,8 @@ type Handler = (request: Request) => Promise<Response>;
 interface Relayed {
   data: {
     sourceContext: null | { file: string; line: number; post: string[]; target: string }[];
-    topFrame: null | { file: string };
+    timestamp: number;
+    topFrame: null | { file: string; line: number };
   };
 }
 
@@ -181,6 +182,44 @@ describe('body size', () => {
       headers: { origin: 'https://app.test', host: 'app.test' },
     });
     expect((await module.POST(request)).status).toBe(400);
+  });
+});
+
+describe('numbers in a report', () => {
+  const relayed = () => (send.mock.calls[0][0] as Relayed).data;
+
+  it.each([9e15, -1, 0, 1e300, Date.now() + 7_200_000, Date.now() - 7_200_000])(
+    'uses the time of the server instead of %d',
+    async (timestamp) => {
+      const before = Date.now();
+      const response = await module.POST(makeRequest({}, payload({ timestamp })));
+      expect(response.status).toBe(200);
+      expect(relayed().timestamp).toBeGreaterThanOrEqual(before);
+      expect(relayed().timestamp).toBeLessThanOrEqual(Date.now());
+    }
+  );
+
+  it('keeps a time that is about right', async () => {
+    const timestamp = Date.now() - 60_000;
+    await module.POST(makeRequest({}, payload({ timestamp: timestamp + 0.5 })));
+    expect(relayed().timestamp).toBe(timestamp);
+  });
+
+  it('skips frames with a position no file can have', async () => {
+    const at = (position: string) => `    at f (https://app.test/_next/static/a.js:${position})`;
+    const stack = ['999999999999999999999:1', '1:99999999999', `${'9'.repeat(400)}:1`, '7:3'];
+    const response = await module.POST(
+      makeRequest({}, payload({ stack: ['Error: m', ...stack.map(at)].join('\n') }))
+    );
+    expect(response.status).toBe(200);
+    expect(relayed().topFrame).toMatchObject({ line: 7, column: 3 });
+  });
+
+  it('reports an error without a frame when no position is valid', async () => {
+    await module.POST(
+      makeRequest({}, payload({ stack: 'at f (https://app.test/x.js:999999999999999999999:1)' }))
+    );
+    expect(relayed().topFrame).toBeNull();
   });
 });
 

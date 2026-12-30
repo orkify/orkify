@@ -519,9 +519,12 @@ const EMOJI_CATEGORIES: { icon: string; emojis: string[] }[] = [
         const lookupKey = `${storageId}_thread_lookup`;
         if (presetEmail && visitorHash && !threadId && !sessionStorage.getItem(lookupKey)) {
           try {
-            const threadRes = await fetch(
-              `${baseUrl}/api/chat/thread?widgetKey=${widgetKey}&visitorEmail=${encodeURIComponent(presetEmail)}&visitorHash=${encodeURIComponent(visitorHash)}`
-            );
+            // In the body, not in the URL: URLs end up in access logs
+            const threadRes = await fetch(`${baseUrl}/api/chat/thread?widgetKey=${widgetKey}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ widgetKey, visitorEmail: presetEmail, visitorHash }),
+            });
             if (threadRes.ok) {
               const data = await threadRes.json();
               if (data.threadId) {

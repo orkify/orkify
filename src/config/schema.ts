@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { z } from 'zod';
 import {
   DEFAULT_LOG_MAX_AGE,
@@ -27,6 +28,10 @@ export const startOptionsSchema = z.object({
   restartDelay: z.number().int().nonnegative().default(DEFAULT_RESTART_DELAY),
   sticky: z.boolean().default(false),
   port: z.number().int().positive().optional(),
+  host: z
+    .string()
+    .refine((host) => isIP(host) !== 0, 'host must be an IP address')
+    .optional(),
   reloadRetries: z.number().int().min(0).max(3).default(DEFAULT_RELOAD_RETRIES),
   healthCheck: z.string().startsWith('/').optional(),
   logMaxSize: z.number().int().min(MIN_LOG_MAX_SIZE).default(DEFAULT_LOG_MAX_SIZE),

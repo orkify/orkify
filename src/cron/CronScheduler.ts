@@ -1,4 +1,5 @@
 import { CronExpressionParser } from 'cron-parser';
+import { isIPv6 } from 'node:net';
 import type { Orchestrator } from '../daemon/Orchestrator.js';
 import type { CronJob } from '../types/index.js';
 
@@ -164,7 +165,8 @@ export class CronScheduler {
 
     state.running = true;
 
-    fetch(`http://localhost:${port}${job.path}`, {
+    const host = this.orchestrator.getLocalHost(processName);
+    fetch(`http://${isIPv6(host) ? `[${host}]` : host}:${port}${job.path}`, {
       method,
       headers,
       signal: AbortSignal.timeout(timeout),

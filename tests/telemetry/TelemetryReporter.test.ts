@@ -261,6 +261,29 @@ describe('TelemetryReporter', () => {
       expect(events[2]).toMatchObject({ type: 'worker:exit', signal: 'SIGTERM' });
     });
 
+    it('keeps a crash with a lot of output within the size limit', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      reporter.start();
+      const emitter = orchestrator as unknown as EventEmitter;
+      for (let worker = 0; worker < 8; worker++) {
+        for (let i = 0; i < TELEMETRY_LOG_RING_SIZE; i++) {
+          const data = `${'x'.repeat(65_000)} last words of ${worker}`;
+          emitter.emit('log', { processName: 'app', workerId: worker, type: 'out', data });
+        }
+        const exit = { processName: 'app', workerId: worker, code: 1, signal: null };
+        emitter.emit('worker:exit', exit);
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const raw: string = fetchSpy.mock.calls[0][1].body;
+      expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(TELEMETRY_MAX_PAYLOAD_BYTES + 1024);
+      const crashes = (JSON.parse(raw).events as { type: string; lastLogs: string[] }[]).filter(
+        (e) => e.type === 'worker:crash'
+      );
+      expect(crashes).toHaveLength(8);
+      crashes.forEach((e, i) => expect(e.lastLogs.at(-1)).toMatch(`last words of ${i}`));
+    });
+
     it('clears log ring after attaching to crash event', async () => {
       reporter.start();
 

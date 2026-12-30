@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { resolve } from 'node:path';
 import type { ProcessInfo, UpPayload } from '../../types/index.js';
+import { isStickyHost, urlHost } from '../../cluster/sticky-host.js';
 import {
   DEFAULT_LOG_MAX_AGE,
   DEFAULT_LOG_MAX_FILES,
@@ -70,6 +71,10 @@ export const upCommand = new Command('up')
   .option('--restart-delay <ms>', 'Delay between restarts', '100')
   .option('--sticky', 'Enable sticky sessions for Socket.IO')
   .option('--port <port>', 'Port for sticky session routing (required with --sticky)')
+  .option(
+    '--host <address>',
+    'IP address the sticky balancer listens on (default: 127.0.0.1; 0.0.0.0 for all interfaces)'
+  )
   .option('--reload-retries <count>', 'Retries per worker slot during reload (0-3)', '3')
   .option('--health-check <path>', 'Health check endpoint path (e.g. /health)')
   .option(
@@ -101,6 +106,13 @@ export const upCommand = new Command('up')
         process.exit(1);
       }
 
+      if (options.host !== undefined && !isStickyHost(options.host)) {
+        console.error(
+          chalk.red('✗ Error: --host must be an IP address, e.g. 127.0.0.1 or 0.0.0.0')
+        );
+        process.exit(1);
+      }
+
       const restartOnMemRaw = options.restartOnMem || options.restartOnMemory;
 
       const cronJobs = options.cron ? parseCronSpecs(options.cron as string[]) : [];
@@ -122,6 +134,7 @@ export const upCommand = new Command('up')
         restartDelay: parseInt(options.restartDelay, 10),
         sticky: options.sticky || false,
         port: options.port ? parseInt(options.port, 10) : undefined,
+        host: options.host,
         reloadRetries: parseInt(options.reloadRetries, 10),
         healthCheck: options.healthCheck,
         logMaxSize: parseLogSize(options.logMaxSize),
@@ -138,7 +151,8 @@ export const upCommand = new Command('up')
         console.log(chalk.green(`✓ Process "${printable(info.name)}" started`));
         console.log(`  Mode: ${info.execMode} | Workers: ${info.workerCount}`);
         if (info.sticky) {
-          console.log(`  Sticky sessions: enabled`);
+          const address = info.host && info.port ? ` on ${urlHost(info.host)}:${info.port}` : '';
+          console.log(`  Sticky sessions: enabled${address}`);
         }
 
         await waitForReady(info.name, info.workerCount);

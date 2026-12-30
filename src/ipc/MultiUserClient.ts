@@ -2,8 +2,9 @@ import { execSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { connect } from 'node:net';
 import { platform } from 'node:os';
+import { z } from 'zod';
 import type { IPCMessage, IPCResponse, ProcessInfo } from '../types/index.js';
-import { IPC_CONNECT_TIMEOUT, IPC_RESPONSE_TIMEOUT, IPCMessageType } from '../constants.js';
+import { IPCMessageType } from '../constants.js';
 import { createMessageParser, createRequest, serialize } from './protocol.js';
 
 export interface UserProcessList {
@@ -19,6 +20,34 @@ export interface ListAllUsersResult {
   /** Users whose sockets couldn't be accessed (permission denied) */
   inaccessibleUsers: string[];
 }
+
+/** Time for a daemon to accept the connection and to send its complete list. */
+const QUERY_TIMEOUT = 5000;
+
+// The answer comes from a program of another user. It must have the fields that are
+// shown; everything else is passed on.
+const processListSchema = z.array(
+  z.looseObject({
+    id: z.number(),
+    name: z.string(),
+    execMode: z.string(),
+    status: z.string(),
+    pid: z.number().optional(),
+    port: z.number().optional(),
+    workers: z.array(
+      z.looseObject({
+        id: z.number(),
+        pid: z.number().optional(),
+        status: z.string(),
+        restarts: z.number(),
+        crashes: z.number(),
+        uptime: z.number(),
+        memory: z.number(),
+        cpu: z.number(),
+      })
+    ),
+  })
+);
 
 /**
  * Check if running with elevated privileges
@@ -121,65 +150,60 @@ async function getProcessListFromSocket(
   socketPath: string
 ): Promise<{ error: string } | { processes: ProcessInfo[] }> {
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => {
+    const finish = (result: { error: string } | { processes: ProcessInfo[] }) => {
+      clearTimeout(timeout);
       socket.destroy();
-      resolve({ error: 'Connection timeout' });
-    }, IPC_CONNECT_TIMEOUT);
+      resolve(result);
+    };
+    const timeout = setTimeout(
+      () => finish({ error: `No answer within ${QUERY_TIMEOUT / 1000} seconds` }),
+      QUERY_TIMEOUT
+    );
 
     const socket = connect(socketPath);
     const messageParser = createMessageParser();
 
     socket.on('connect', () => {
-      clearTimeout(timeout);
-
-      const responseTimeout = setTimeout(() => {
-        socket.destroy();
-        resolve({ error: 'Response timeout' });
-      }, IPC_RESPONSE_TIMEOUT);
-
-      const request = createRequest(IPCMessageType.LIST);
-      socket.write(serialize(request));
-
-      socket.on('data', (chunk) => {
-        let messages: IPCMessage[];
-        try {
-          messages = messageParser(chunk);
-        } catch (err) {
-          clearTimeout(responseTimeout);
-          socket.destroy();
-          resolve({ error: (err as Error).message });
-          return;
-        }
-        for (const message of messages) {
-          clearTimeout(responseTimeout);
-          const response = message as IPCResponse;
-          socket.end();
-          if (response.success && Array.isArray(response.data)) {
-            resolve({ processes: response.data as ProcessInfo[] });
-          } else {
-            resolve({ error: response.error || 'Unknown error' });
-          }
-          return;
-        }
-      });
+      socket.write(serialize(createRequest(IPCMessageType.LIST)));
     });
 
-    socket.on('error', (err) => {
-      clearTimeout(timeout);
-      socket.destroy();
+    socket.on('data', (chunk) => {
+      let messages: IPCMessage[];
+      try {
+        messages = messageParser(chunk);
+      } catch (err) {
+        finish({ error: (err as Error).message });
+        return;
+      }
+      if (messages.length > 0) finish(readProcessList(messages[0] as IPCResponse));
+    });
 
+    socket.on('close', () => finish({ error: 'Connection closed without an answer' }));
+
+    socket.on('error', (err) => {
       const errorCode = (err as NodeJS.ErrnoException).code;
       if (errorCode === 'EACCES' || errorCode === 'EPERM') {
-        resolve({ error: 'Permission denied' });
+        finish({ error: 'Permission denied' });
       } else if (errorCode === 'ECONNREFUSED') {
-        resolve({ error: 'Daemon not running' });
+        finish({ error: 'Daemon not running' });
       } else if (errorCode === 'ENOENT') {
-        resolve({ error: 'Socket not found' });
+        finish({ error: 'Socket not found' });
       } else {
-        resolve({ error: err.message });
+        finish({ error: err.message });
       }
     });
   });
+}
+
+function readProcessList(response: IPCResponse): { error: string } | { processes: ProcessInfo[] } {
+  if (!response.success) {
+    const { error } = response;
+    return { error: typeof error === 'string' && error ? error : 'Unknown error' };
+  }
+  if (!processListSchema.safeParse(response.data).success) {
+    return { error: 'The answer is not a list of processes' };
+  }
+  return { processes: response.data as ProcessInfo[] };
 }
 
 /**
@@ -209,10 +233,13 @@ export async function listAllUsers(): Promise<ListAllUsersResult> {
     return { users, warnings, inaccessibleUsers };
   }
 
-  // Connect to each socket and get process list
-  for (const { user, socketPath } of sockets) {
-    const result = await getProcessListFromSocket(socketPath);
-
+  // All at the same time, so that nobody can make the others wait
+  const results = await Promise.all(
+    sockets.map(async ({ user, socketPath }) => {
+      return { user, result: await getProcessListFromSocket(socketPath) };
+    })
+  );
+  for (const { user, result } of results) {
     if ('error' in result) {
       if (result.error === 'Permission denied') {
         inaccessibleUsers.push(user);

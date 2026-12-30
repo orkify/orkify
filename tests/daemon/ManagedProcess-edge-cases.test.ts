@@ -531,6 +531,51 @@ describe('ManagedProcess edge cases', () => {
     });
   });
 
+  describe('getLocalHost', () => {
+    it.each([
+      ['127.0.0.1', '127.0.0.1'],
+      ['::1', '::1'],
+      ['0.0.0.0', '127.0.0.1'],
+      ['::', '127.0.0.1'],
+    ])('fork mode: an app on %s is reached at %s', async (bind, expected) => {
+      const script = join(tempDir, 'bind.cjs');
+      writeFileSync(script, `require('http').createServer().listen(0, '${bind}');`);
+      const container = new ManagedProcess(0, createConfig({ script }));
+      expect(container.getLocalHost()).toBe('127.0.0.1');
+      await container.start();
+      await eventually(() => expect(container.getInfo().port).toBeGreaterThan(0));
+      expect(container.getLocalHost()).toBe(expected);
+      await container.stop();
+    });
+
+    it.each([
+      [{}, { port: 3000, address: '::1' }, '::1'],
+      [{}, { port: 3000, address: null }, '127.0.0.1'],
+      [{ port: 3000 }, { port: 3000, address: '192.0.2.1' }, '192.0.2.1'],
+      // The app listens on another port than the one that gets the requests
+      [{ port: 3000 }, { port: 4000, address: '::1' }, '127.0.0.1'],
+      // With sticky sessions the port belongs to the balancer; workers use another one
+      [{ sticky: true, port: 3000 }, { port: 4000, address: '::1' }, '127.0.0.1'],
+      [{ sticky: true, port: 3000, host: '0.0.0.0' }, { port: 4000, address: '::1' }, '127.0.0.1'],
+      [
+        { sticky: true, port: 3000, host: '192.0.2.1' },
+        { port: 4000, address: '::1' },
+        '192.0.2.1',
+      ],
+      [{ sticky: true, port: 3000, host: '::' }, { port: 3000, address: '127.0.0.1' }, '::1'],
+    ])('cluster mode: %j with a worker on %j', (config, address, expected) => {
+      const container = new ManagedProcess(
+        0,
+        createConfig({ workerCount: 2, execMode: ExecMode.CLUSTER, ...config })
+      );
+      const primary = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (container as any).setupClusterHandlers(primary);
+      primary.emit('message', { type: 'worker:listening', workerId: 0, address });
+      expect(container.getLocalHost()).toBe(expected);
+    });
+  });
+
   describe('waitForPrimaryReady timeout behavior', () => {
     // Issue #10: waitForPrimaryReady() resolves silently on timeout instead
     // of rejecting. This means startCluster() appears successful even when

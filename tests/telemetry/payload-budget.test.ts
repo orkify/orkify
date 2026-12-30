@@ -116,4 +116,58 @@ describe('fitPayloadToBudget', () => {
     expect(r.slimmedErrors).toBe(0);
     expect(r.payload.errors[0].sourceContext).not.toBeNull();
   });
+
+  const crash = (exitCode: number, fields: object) =>
+    ({
+      type: 'worker:crash',
+      processName: 'app',
+      workerId: 0,
+      timestamp: 1,
+      exitCode,
+      ...fields,
+    }) as const;
+
+  it('shortens large events, but never drops one', () => {
+    const lastLogs = Array.from(
+      { length: 50 },
+      (_, i) => `#${i} ${'\u4e16'.repeat(65_536)} end ${i}`
+    );
+    const failed = { type: 'process:deploy-failed', processName: 'deploy', timestamp: 1 } as const;
+    const events = [
+      ...Array.from({ length: 30 }, (_, i) => crash(i, { lastLogs })),
+      { ...failed, details: { deployId: 'id', error: 'e'.repeat(3_000_000) } },
+    ];
+    const r = fitPayloadToBudget(payload({ events }), 512 * 1024);
+
+    expect(r.bytes).toBeLessThanOrEqual(512 * 1024);
+    expect(r.slimmedEvents).toBe(31);
+    expect(r.payload.events).toHaveLength(31);
+    expect(r.payload.events.slice(0, 30).map((e) => e.exitCode)).toEqual(
+      Array.from({ length: 30 }, (_, i) => i)
+    );
+    // The last words of a process say most about a crash
+    const logs = r.payload.events[29].lastLogs as string[];
+    expect(logs.at(-1)).toMatch(/end 49$/);
+    expect(r.payload.events[30].details).toMatchObject({ deployId: 'id' });
+  });
+
+  it('leaves events alone when it is enough to drop logs', () => {
+    const events = [crash(1, { lastLogs: ['x'.repeat(5000)] })];
+    const p = payload({ events, logs: Array.from({ length: 40 }, (_, i) => log(i)) });
+    const r = fitPayloadToBudget(p, 60_000);
+    expect(r.payload.events).toEqual(events);
+    expect(r.slimmedEvents).toBe(0);
+  });
+
+  it('shortens the error of a deploy', () => {
+    const deployStatus = {
+      deployId: 'd',
+      targetId: 't',
+      phase: 'failed',
+      error: 'e'.repeat(2e6),
+    } as const;
+    const r = fitPayloadToBudget(payload({ deployStatus }), 512 * 1024);
+    expect(r.bytes).toBeLessThanOrEqual(512 * 1024);
+    expect(r.payload.deployStatus).toMatchObject({ phase: 'failed' });
+  });
 });

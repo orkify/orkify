@@ -130,6 +130,8 @@ export class FakeElement {
 
 export interface FakeRequest {
   body?: unknown;
+  headers?: Record<string, string>;
+  method: string;
   url: string;
 }
 
@@ -199,8 +201,16 @@ export async function openWidget(options: PageOptions = {}) {
     clearTimeout,
     console: { error: () => {}, warn: () => {} },
     document,
-    fetch: async (url: string, init?: { body?: unknown }) => {
-      requests.push({ url, body: init?.body });
+    fetch: async (
+      url: string,
+      init?: { body?: unknown; headers?: Record<string, string>; method?: string }
+    ) => {
+      requests.push({
+        url,
+        body: init?.body,
+        headers: init?.headers,
+        method: init?.method ?? 'GET',
+      });
       const custom = options.fetch?.(url);
       if (custom) return custom;
       if (url.includes('/api/chat/config')) {

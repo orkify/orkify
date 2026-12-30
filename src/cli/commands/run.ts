@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command, Option } from 'commander';
 import { basename, resolve } from 'node:path';
 import type { McpStartPayload, ProcessInfo, UpPayload } from '../../types/index.js';
+import { stickyHost, urlHost } from '../../cluster/sticky-host.js';
 import {
   DEFAULT_LOG_MAX_AGE,
   DEFAULT_LOG_MAX_FILES,
@@ -27,6 +28,10 @@ export const runCommand = new Command('run')
   .option('--args <args>', 'Script arguments (space-separated, quoted)')
   .option('--sticky', 'Enable sticky sessions for Socket.IO')
   .option('--port <port>', 'Port for sticky session routing (required with --sticky)')
+  .option(
+    '--host <address>',
+    'IP address the sticky balancer listens on (default: 127.0.0.1; 0.0.0.0 for all interfaces)'
+  )
   .option('--kill-timeout <ms>', 'Time to wait for graceful shutdown before SIGKILL', '5000')
   .option('--reload-retries <count>', 'Retries per worker slot during reload (0-3)', '3')
   .option('--max-restarts <count>', 'Maximum restart attempts (default 0 in run mode)', '0')
@@ -144,6 +149,7 @@ export const runCommand = new Command('run')
       restartDelay: parseInt(options.restartDelay, 10),
       sticky: options.sticky || false,
       port: options.port ? parseInt(options.port, 10) : undefined,
+      host: options.host,
       reloadRetries: parseInt(options.reloadRetries, 10),
       healthCheck: options.healthCheck,
       logMaxSize: parseLogSize(options.logMaxSize),
@@ -175,7 +181,11 @@ export const runCommand = new Command('run')
         console.log(chalk.cyan(`[orkify] Cluster mode: ${workerCount} workers`));
       }
       if (options.sticky) {
-        console.log(chalk.cyan(`[orkify] Sticky sessions: port ${options.port}`));
+        console.log(
+          chalk.cyan(
+            `[orkify] Sticky sessions: ${urlHost(stickyHost(options.host))}:${options.port}`
+          )
+        );
       }
       if (ctx.telemetry) {
         console.log(chalk.cyan(`[orkify] Telemetry enabled`));

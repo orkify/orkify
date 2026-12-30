@@ -16,7 +16,7 @@ import { DaemonClient } from '../ipc/DaemonClient.js';
 import { isElevated, listAllUsers } from '../ipc/MultiUserClient.js';
 import { isLogTarget } from '../log-files.js';
 import { mapStrings, stripControls } from '../sanitize.js';
-import { truncate } from '../truncate.js';
+import { truncate, truncateStart } from '../truncate.js';
 
 // Shared IPC client for all MCP sessions. DaemonClient is stateless per-request,
 // so concurrent tool calls from different sessions safely share a single instance.
@@ -90,7 +90,7 @@ function formatLogs(files: Array<{ lines: string[] }>): ToolResult {
     .map((file) => {
       const full = stripControls(file.lines.join('\n'));
       if (full.length <= limit) return full;
-      return `[truncated: only the end is shown]\n${full.slice(-limit).replace(/^[\uDC00-\uDFFF]/, '')}`;
+      return `[truncated: only the end is shown]\n${truncateStart(full, limit)}`;
     })
     .join('\n');
   return toolResult(text, true);
@@ -207,6 +207,12 @@ export function createMcpServer(options?: { authInfo?: AuthInfo }): McpServer {
         .number()
         .optional()
         .describe('Port for sticky session routing (required with sticky)'),
+      host: z
+        .string()
+        .optional()
+        .describe(
+          'IP address the sticky balancer listens on (default 127.0.0.1; 0.0.0.0 for all interfaces)'
+        ),
       nodeArgs: z
         .array(z.string())
         .optional()
@@ -230,6 +236,7 @@ export function createMcpServer(options?: { authInfo?: AuthInfo }): McpServer {
           cwd,
           sticky: params.sticky || false,
           port: params.port,
+          host: params.host,
           nodeArgs: params.nodeArgs || [],
           args: params.args || [],
           healthCheck: params.healthCheck,

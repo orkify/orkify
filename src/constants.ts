@@ -182,7 +182,7 @@ try {
               const addr = this.address();
               if (addr && typeof addr === "object" && addr.port) {
                 _portReported = true;
-                s({ __orkify: true, type: "listening", data: { port: addr.port } });
+                s({ __orkify: true, type: "listening", data: { port: addr.port, address: addr.address } });
               }
             }
           });
@@ -328,6 +328,11 @@ export const ORKIFY_DEPLOYS_DIR = join(ORKIFY_HOME, 'deploys');
 export const DEPLOY_META_FILE = 'orkify-deploy-meta.json';
 export const LAST_DEPLOYED_FILE = 'last-deployed.json';
 export const DEPLOY_CRASH_WINDOW_DEFAULT = 30; // seconds
+/** Largest artifact a deploy downloads: the most a single upload to the storage can have. */
+export const DEPLOY_MAX_ARTIFACT_BYTES = 5 * 1024 ** 3;
+/** How long a download may go without any data, and how long it may take in total. */
+export const DEPLOY_DOWNLOAD_STALL_TIMEOUT = 60_000;
+export const DEPLOY_DOWNLOAD_TIMEOUT = 60 * 60_000;
 export const ORKIFY_CONFIG_FILE = 'orkify.yml';
 
 // Telemetry

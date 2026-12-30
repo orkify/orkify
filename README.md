@@ -144,6 +144,7 @@ orkify run app.js -w 4
 --restart-delay <ms>      Delay between restarts (default: 100)
 --sticky                  Enable sticky sessions for WebSocket/Socket.IO
 --port <port>             Port for sticky routing (defaults to PORT env)
+--host <address>          IP address for sticky routing (default: 127.0.0.1)
 --reload-retries <count>  Retries per worker slot during reload (0-3, default: 3)
 --health-check <path>     Health check endpoint (e.g. /health, requires --port)
 --log-max-size <size>     Max log file size before rotation (default: 100M)
@@ -390,6 +391,14 @@ orkify up socket-server.js -w 4 --sticky --port 3000
 
 This extracts session IDs from Socket.IO handshakes and consistently routes connections to the same worker based on a hash of the session ID.
 
+With `--sticky`, orkify itself opens the port and passes the connections on to the workers. By default it listens on `127.0.0.1`, so the port is reachable from the same machine only, for example by a reverse proxy such as nginx. The host your app passes to `listen()` has no effect on this. To accept connections from other machines, or inside a container, set the address with `--host`:
+
+```bash
+orkify up socket-server.js -w 4 --sticky --port 3000 --host 0.0.0.0
+```
+
+`--host` takes an IP address: `0.0.0.0` for all IPv4 interfaces, `::` for all interfaces, or the address of one interface.
+
 ## Log Rotation
 
 orkify automatically rotates process logs to prevent unbounded disk growth. Logs are written to `~/.orkify/logs/` and rotated when a file exceeds the size threshold or on the first write of a new day.
@@ -625,6 +634,7 @@ processes:
 | `restartDelay`  | `100`              | Delay between restarts in ms                             |
 | `sticky`        | `false`            | Enable sticky sessions for WebSocket/Socket.IO           |
 | `port`          | —                  | Port for sticky session routing                          |
+| `host`          | `127.0.0.1`        | IP address the sticky balancer listens on                |
 | `reloadRetries` | `3`                | Retries per worker slot during reload (0-3)              |
 | `healthCheck`   | —                  | Health check endpoint path (e.g. `/health`)              |
 | `cron`          | —                  | [Cron jobs](#cron-scheduler) (array of schedule + path)  |
@@ -651,7 +661,7 @@ To automatically restore processes after a server reboot, use the provided syste
 which orkify
 
 # Copy the template unit (shipped with the npm package)
-sudo cp $(npm root -g)/orkify/boot/systemd/orkify@.service /etc/systemd/system/
+sudo cp $(npm root -g)/@orkify/cli/boot/systemd/orkify@.service /etc/systemd/system/
 
 # If your orkify binary is not at /usr/local/bin/orkify, edit the unit file:
 #   sudo systemctl edit orkify@  →  override ExecStart/ExecStop paths
@@ -771,7 +781,7 @@ spec:
 ### Socket.IO in Containers
 
 ```dockerfile
-CMD ["orkify", "run", "server.js", "-w", "4", "--sticky", "--port", "3000", "--silent"]
+CMD ["orkify", "run", "server.js", "-w", "4", "--sticky", "--port", "3000", "--host", "0.0.0.0", "--silent"]
 ```
 
 ### Container Options
@@ -786,6 +796,7 @@ The `run` command supports the same core options as `up`:
 --args="<args>"           Arguments passed to your script (quoted)
 --sticky                  Enable sticky sessions for Socket.IO
 --port <port>             Port for sticky session routing
+--host <address>          IP address for sticky session routing (default: 127.0.0.1)
 --kill-timeout <ms>       Graceful shutdown timeout (default: 5000)
 --reload-retries <count>  Retries per worker slot during reload (0-3, default: 3)
 --silent                  Suppress startup messages (cleaner container logs)
@@ -818,13 +829,13 @@ Container Orchestrator
 
 ### Quick Reference
 
-| Scenario               | Command                                                |
-| ---------------------- | ------------------------------------------------------ |
-| Simple container       | `orkify run app.js --silent`                           |
-| Multi-core container   | `orkify run app.js -w 4 --silent`                      |
-| Socket.IO in container | `orkify run app.js -w 4 --sticky --port 3000 --silent` |
-| Development (verbose)  | `orkify run app.js`                                    |
-| Long graceful shutdown | `orkify run app.js --kill-timeout 30000 --silent`      |
+| Scenario               | Command                                                               |
+| ---------------------- | --------------------------------------------------------------------- |
+| Simple container       | `orkify run app.js --silent`                                          |
+| Multi-core container   | `orkify run app.js -w 4 --silent`                                     |
+| Socket.IO in container | `orkify run app.js -w 4 --sticky --port 3000 --host 0.0.0.0 --silent` |
+| Development (verbose)  | `orkify run app.js`                                                   |
+| Long graceful shutdown | `orkify run app.js --kill-timeout 30000 --silent`                     |
 
 ## Deployment
 
@@ -1086,7 +1097,7 @@ processes:
 ### How It Works
 
 1. When a job is due, the scheduler looks up the process port via the orchestrator
-2. It makes an HTTP request to `http://localhost:{port}{path}` with the cron secret as `Authorization: Bearer <secret>`
+2. It makes an HTTP request to the address your app listens on (e.g. `http://127.0.0.1:{port}{path}`) with the cron secret as `Authorization: Bearer <secret>`. The `Host` header is that address, not `localhost`. If orkify cannot detect the address, because a child process of your app opens the port, it uses `127.0.0.1`
 3. In cluster mode, the OS routes each request to a single worker — no duplication across workers
 4. The port is auto-detected when your app calls `server.listen()` — works in both fork and cluster mode
 

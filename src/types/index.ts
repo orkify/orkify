@@ -24,6 +24,8 @@ export interface ProcessConfig {
   restartDelay: number;
   sticky: boolean;
   port?: number;
+  /** IP address the sticky balancer listens on. Without it: this machine only. */
+  host?: string;
   reloadRetries?: number;
   healthCheck?: string;
   logMaxSize: number;
@@ -74,6 +76,8 @@ export interface ProcessInfo {
   watch: boolean;
   sticky: boolean;
   port?: number;
+  /** Address of the sticky balancer; only with `sticky`. */
+  host?: string;
 }
 
 export interface IPCMessage {
@@ -118,6 +122,7 @@ export interface UpPayload {
   restartDelay?: number;
   sticky?: boolean;
   port?: number;
+  host?: string;
   reloadRetries?: number;
   healthCheck?: string;
   logMaxSize?: number;
@@ -181,6 +186,8 @@ export interface McpStartPayload {
 
 export interface McpStatusResponse {
   running: boolean;
+  /** advanced-http is set up, but the dashboard has not enabled it (yet). */
+  waitingForConfig?: boolean;
   transport?: McpTransport;
   port?: number;
   bind?: string;

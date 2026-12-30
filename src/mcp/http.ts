@@ -1,7 +1,7 @@
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import {
@@ -37,8 +37,19 @@ const SESSION_TTL_MS = 30 * 60 * 1000;
 // How often to check for expired sessions (5 minutes)
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
+// The server runs in the daemon. Connections must not use up its file descriptors.
+const MAX_CONNECTIONS = 100;
+/** Time for the headers of a request, also for the first one on a new connection. */
+const HEADERS_TIMEOUT_MS = 10_000;
+/** Time for a whole request. Responses, such as an open event stream, can take longer. */
+const REQUEST_TIMEOUT_MS = 30_000;
+const KEEP_ALIVE_TIMEOUT_MS = 5000;
+const TIMEOUT_CHECK_INTERVAL_MS = 2000;
+/** Time for running requests when the server stops. */
+const SHUTDOWN_GRACE_MS = 2000;
+const ERROR_LOG_INTERVAL_MS = 60_000;
+
 export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpServer> {
-  startConfigWatcher();
   const verifier = options.tokenVerifier ?? new LocalConfigVerifier();
   const app = express();
 
@@ -137,6 +148,8 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
     sessionOwners.delete(sessionId);
   }
 
+  const stopConfigWatcher = startConfigWatcher();
+
   // Periodic sweep of idle sessions
   const sweepTimer = setInterval(() => {
     const cutoff = Date.now() - SESSION_TTL_MS;
@@ -233,16 +246,55 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
     res.status(200).end();
   });
 
-  const httpServer = createServer(app);
+  // Express would answer with a page that shows the stack trace
+  app.use((err: Error & { status?: number }, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error('MCP request failed:', err.message);
+    const error =
+      status === 400
+        ? { code: -32700, message: 'Parse error' }
+        : { code: -32603, message: status === 413 ? 'Request too large' : 'Internal error' };
+    res.status(status).json({ jsonrpc: '2.0', error, id: null });
+  });
+
+  const httpServer = createServer(
+    {
+      headersTimeout: HEADERS_TIMEOUT_MS,
+      requestTimeout: REQUEST_TIMEOUT_MS,
+      keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
+      connectionsCheckingInterval: TIMEOUT_CHECK_INTERVAL_MS,
+    },
+    app
+  );
+  httpServer.maxConnections = MAX_CONNECTIONS;
 
   // Wait for the server to actually be listening (surfaces bind errors like port conflicts)
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(options.port, options.bind, () => {
-      httpServer.removeListener('error', reject);
-      console.error(`MCP HTTP server listening on http://${options.bind}:${options.port}/mcp`);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(options.port, options.bind, () => {
+        httpServer.removeListener('error', reject);
+        console.error(`MCP HTTP server listening on http://${options.bind}:${options.port}/mcp`);
+        resolve();
+      });
     });
+  } catch (err) {
+    clearInterval(sweepTimer);
+    stopConfigWatcher();
+    throw err;
+  }
+
+  // From here on, an error means that a connection could not be accepted, e.g.
+  // because of too many open files. Without a listener it would end the daemon.
+  let lastErrorLog = 0;
+  httpServer.on('error', (err) => {
+    if (Date.now() - lastErrorLog < ERROR_LOG_INTERVAL_MS) return;
+    lastErrorLog = Date.now();
+    console.error('MCP HTTP server error:', err.message);
   });
 
   async function shutdown(): Promise<void> {
@@ -260,8 +312,13 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
 
     // Stop accepting new connections and close the server
     await new Promise<void>((resolve) => {
-      httpServer.close(() => resolve());
+      const force = setTimeout(() => httpServer.closeAllConnections(), SHUTDOWN_GRACE_MS);
+      httpServer.close(() => {
+        clearTimeout(force);
+        resolve();
+      });
     });
+    stopConfigWatcher();
   }
 
   // Graceful shutdown on signals (skip when running inside the daemon)

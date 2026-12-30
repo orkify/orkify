@@ -19,7 +19,6 @@ import type {
   LogsPayload,
   McpStartPayload,
   ProcessConfig,
-  ProjectConfig,
   RestorePayload,
   SnapPayload,
   TargetPayload,
@@ -46,8 +45,7 @@ import { type ClientConnection, DaemonServer } from '../ipc/DaemonServer.js';
 import { createResponse } from '../ipc/protocol.js';
 import { maxShutdownTime } from '../ipc/shutdown-time.js';
 import { isLogTarget, logFile } from '../log-files.js';
-import { RemoteConfigVerifier } from '../mcp/auth.js';
-import { type McpHttpServer, startMcpHttpServer } from '../mcp/http.js';
+import { McpController } from '../mcp/McpController.js';
 import { createPidFile } from '../pid-file.js';
 import { makeHomePrivate, mkdirPrivate } from '../private-files.js';
 import { TelemetryReporter } from '../telemetry/TelemetryReporter.js';
@@ -257,9 +255,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   }, 1000);
   alertInterval.unref();
 
-  // MCP HTTP server state
-  let mcpServer: McpHttpServer | null = null;
-  let mcpOptions: McpStartPayload | null = null;
+  const mcp = new McpController(configStore, (capable) => telemetry?.setMcpCapable(capable));
 
   // Forward logs to connected clients
   orchestrator.on('log', (data) => {
@@ -348,7 +344,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     await orchestrator.snap({
       noEnv: payload?.noEnv,
       file: payload?.file,
-      mcpOptions: mcpOptions ?? undefined,
+      mcpOptions: mcp.getOptions() ?? undefined,
     });
     return createResponse(request.id, true, { saved: true });
   });
@@ -365,15 +361,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     }
 
     // Restore MCP HTTP server if it was running when snapshot was taken
-    if (mcpState && !mcpServer) {
+    if (mcpState && !mcp.getOptions()) {
       try {
-        mcpServer = await startMcpHttpServer({
-          port: mcpState.port,
-          bind: mcpState.bind,
-          cors: mcpState.cors,
-          skipSignalHandlers: true,
-        });
-        mcpOptions = mcpState;
+        await mcp.start(mcpState);
       } catch (err) {
         console.error('Failed to restore MCP server:', (err as Error).message);
       }
@@ -546,7 +536,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     telemetry.start();
 
     // If MCP advanced-http is pending, mark capability
-    if (mcpOptions?.transport === 'advanced-http') {
+    if (mcp.getOptions()?.transport === 'advanced-http') {
       telemetry.setMcpCapable(true);
     }
 
@@ -613,7 +603,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       pid: process.pid,
       env,
       processes,
-      mcpOptions: mcpOptions ?? undefined,
+      mcpOptions: mcp.getOptions() ?? undefined,
     });
   });
 
@@ -640,110 +630,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       );
     }
 
-    // advanced-http: don't start server immediately — wait for config sync
-    if (payload.transport === 'advanced-http') {
-      mcpOptions = payload;
-      telemetry?.setMcpCapable(true);
-      console.log('MCP advanced-http registered — server will start after first config sync');
-      return createResponse(request.id, true, {
-        started: false,
-        waitingForConfig: true,
-        port: payload.port,
-        bind: payload.bind,
-      });
-    }
-
-    // Already running with same options → idempotent success
-    if (mcpServer && mcpOptions) {
-      if (
-        mcpOptions.transport === payload.transport &&
-        mcpOptions.port === payload.port &&
-        mcpOptions.bind === payload.bind &&
-        mcpOptions.cors === payload.cors
-      ) {
-        return createResponse(request.id, true, {
-          started: false,
-          reason: 'already_running',
-          port: mcpOptions.port,
-          bind: mcpOptions.bind,
-        });
-      }
-      // Different options → stop old, start new.
-      // Stop first, then start. If the new one fails, the old one is gone.
-      const oldServer = mcpServer;
-      const oldOptions = mcpOptions;
-      try {
-        await oldServer.shutdown();
-        mcpServer = null;
-        mcpOptions = null;
-
-        mcpServer = await startMcpHttpServer({
-          port: payload.port,
-          bind: payload.bind,
-          cors: payload.cors,
-          skipSignalHandlers: true,
-        });
-        mcpOptions = payload;
-        return createResponse(request.id, true, {
-          started: true,
-          port: payload.port,
-          bind: payload.bind,
-        });
-      } catch (err) {
-        // New server failed to start — try to restore the old one
-        try {
-          mcpServer = await startMcpHttpServer({
-            port: oldOptions.port,
-            bind: oldOptions.bind,
-            cors: oldOptions.cors,
-            skipSignalHandlers: true,
-          });
-          mcpOptions = oldOptions;
-        } catch (restoreErr) {
-          console.error(
-            'MCP server is down — failed to restore previous config:',
-            (restoreErr as Error).message
-          );
-        }
-        throw err;
-      }
-    }
-
-    mcpServer = await startMcpHttpServer({
-      port: payload.port,
-      bind: payload.bind,
-      cors: payload.cors,
-      skipSignalHandlers: true,
-    });
-    mcpOptions = payload;
-    return createResponse(request.id, true, {
-      started: true,
-      port: payload.port,
-      bind: payload.bind,
-    });
+    return createResponse(request.id, true, await mcp.start(payload));
   });
 
   server.registerHandler(IPCMessageType.MCP_STOP, async (request) => {
-    if (!mcpServer) {
-      return createResponse(request.id, true, { stopped: false, reason: 'not_running' });
-    }
-    await mcpServer.shutdown();
-    mcpServer = null;
-    mcpOptions = null;
-    return createResponse(request.id, true, { stopped: true });
+    const stopped = await mcp.stop();
+    return createResponse(
+      request.id,
+      true,
+      stopped ? { stopped } : { stopped, reason: 'not_running' }
+    );
   });
 
   server.registerHandler(IPCMessageType.MCP_STATUS, async (request) => {
-    if (!mcpServer || !mcpOptions) {
-      return createResponse(request.id, true, { running: false });
-    }
-    return createResponse(request.id, true, {
-      running: true,
-      transport: mcpOptions.transport,
-      port: mcpOptions.port,
-      bind: mcpOptions.bind,
-      cors: mcpOptions.cors,
-    });
+    return createResponse(request.id, true, mcp.status());
   });
 
   server.registerHandler(IPCMessageType.CRASH_TEST, async (request) => {
@@ -752,36 +652,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       throw new Error('CRASH_TEST trigger');
     }, 100);
     return createResponse(request.id, true, { crashing: true });
-  });
-
-  // Config-driven MCP lifecycle: start/stop MCP server based on remote config
-  async function syncMcpServer({ mcp }: ProjectConfig): Promise<void> {
-    if (mcpOptions?.transport !== 'advanced-http') return;
-
-    if (mcp.enabled && !mcpServer) {
-      mcpServer = await startMcpHttpServer({
-        port: mcpOptions.port,
-        bind: mcpOptions.bind,
-        cors: mcpOptions.cors,
-        skipSignalHandlers: true,
-        tokenVerifier: new RemoteConfigVerifier(configStore),
-      });
-      console.log(
-        `MCP advanced-http server started on http://${mcpOptions.bind}:${mcpOptions.port}/mcp`
-      );
-    } else if (!mcp.enabled && mcpServer) {
-      await mcpServer.shutdown();
-      mcpServer = null;
-      console.log('MCP advanced-http server stopped (disabled via config)');
-    }
-    // If keys changed while running: no restart needed, verifier reads from ConfigStore live
-  }
-
-  configStore.on('config:updated', (config: ProjectConfig) => {
-    // Nobody awaits a listener: a rejection would end the daemon and all apps
-    syncMcpServer(config).catch((err: Error) => {
-      console.error('Failed to apply the MCP config from the dashboard:', err.message);
-    });
   });
 
   // Release PID lock and clean up socket
@@ -818,13 +688,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       clearInterval(alertInterval);
       cronScheduler.shutdown();
       // Shut down MCP HTTP server first (before closing the IPC server)
-      if (mcpServer) {
-        await mcpServer.shutdown().catch((err) => {
-          console.error('MCP server shutdown error:', (err as Error).message);
-        });
-        mcpServer = null;
-        mcpOptions = null;
-      }
+      await mcp.shutdown().catch((err: Error) => {
+        console.error('MCP server shutdown error:', err.message);
+      });
       await telemetry?.shutdown();
       await orchestrator.shutdown({ persistCache: opts?.persistCache });
     } catch (err) {
@@ -840,16 +706,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     }
   }
 
-  async function startMcpHttpFromPayload(opts: McpStartPayload): Promise<void> {
-    mcpServer = await startMcpHttpServer({
-      port: opts.port,
-      bind: opts.bind,
-      cors: opts.cors,
-      skipSignalHandlers: true,
-    });
-    mcpOptions = opts;
-  }
-
   /** Allow the caller to mark that server.stop()/cleanup() should be skipped
    * (e.g. because crash recovery already cleaned up the socket). */
   function markSkipServerStop() {
@@ -861,8 +717,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     cronScheduler,
     server,
     telemetry,
-    startMcpHttp: startMcpHttpFromPayload,
-    getMcpOptions: () => mcpOptions,
+    startMcpHttp: async (opts) => {
+      await mcp.start(opts);
+    },
+    getMcpOptions: () => mcp.getOptions(),
     gracefulShutdown,
     startServer: () => server.start(),
     cleanup,

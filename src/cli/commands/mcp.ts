@@ -137,6 +137,12 @@ mcpCommand
           )
         );
         if (data.cors) console.log(`  CORS: ${data.cors}`);
+      } else if (data.waitingForConfig) {
+        console.log(
+          chalk.yellow(
+            `MCP server is not listening (${data.transport}): waiting for the dashboard to enable it`
+          )
+        );
       } else {
         console.log('MCP HTTP server is not running');
       }

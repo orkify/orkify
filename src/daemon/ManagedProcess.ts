@@ -4,9 +4,9 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import pidusage from 'pidusage';
 import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
 import { childEnv } from '../child-env.js';
+import { stickyHost, stickyLocalHost } from '../cluster/sticky-host.js';
 import {
   CACHE_FLUSH_TIMEOUT,
   CLUSTER_STOP_MARGIN,
@@ -18,6 +18,7 @@ import {
   STABLE_UPTIME,
 } from '../constants.js';
 import { logFile } from '../log-files.js';
+import { getProcessStats } from './process-stats.js';
 import { RotatingWriter } from './RotatingWriter.js';
 import { isCrash } from './worker-exit.js';
 
@@ -80,6 +81,8 @@ export class ManagedProcess extends EventEmitter {
   private forkReady = false;
   private forkLaunchTimer: NodeJS.Timeout | null = null;
   private detectedPort: number | undefined;
+  /** IP address the detected port is bound to. */
+  private detectedAddress: string | undefined;
   readonly cronSecret: string | undefined;
   private primaryCreatedAt = Date.now();
   /**
@@ -279,10 +282,7 @@ export class ManagedProcess extends EventEmitter {
 
       // Port auto-detection from the metrics probe's net.Server.listen hook
       if (msg?.__orkify && msg.type === 'listening' && msg.data) {
-        const port = (msg.data as { port?: number }).port;
-        if (port && !this.detectedPort) {
-          this.detectedPort = port;
-        }
+        this.noteListening(msg.data);
         if (!this.forkReady) {
           this.forkReady = true;
           this.clearForkLaunchTimer();
@@ -409,6 +409,7 @@ export class ManagedProcess extends EventEmitter {
     // Set sticky port for TCP-level session routing
     if (this.config.sticky && this.config.port) {
       env.ORKIFY_STICKY_PORT = String(this.config.port);
+      env.ORKIFY_STICKY_HOST = stickyHost(this.config.host);
     }
 
     // Pass health check config to ClusterWrapper
@@ -458,10 +459,7 @@ export class ManagedProcess extends EventEmitter {
 
         case 'worker:listening': {
           const listeningWorkerId = msg.workerId as number;
-          const addr = msg.address as undefined | { port?: number };
-          if (addr?.port && !this.detectedPort) {
-            this.detectedPort = addr.port;
-          }
+          this.noteListening(msg.address);
           this.hasReadyWorkers = true;
           this.clearLaunchTimer(listeningWorkerId);
           this.updateWorkerState(listeningWorkerId, { ready: true, status: ProcessStatus.ONLINE });
@@ -816,7 +814,7 @@ export class ManagedProcess extends EventEmitter {
   private async collectStats(): Promise<void> {
     if (this.config.execMode === ExecMode.FORK && this.forkProcess?.pid) {
       try {
-        const stats = await pidusage(this.forkProcess.pid);
+        const stats = await getProcessStats(this.forkProcess.pid);
         // Store stats for getInfo() — preserve probe metrics
         this.forkStats.memory = stats.memory;
         this.forkStats.cpu = stats.cpu;
@@ -828,7 +826,7 @@ export class ManagedProcess extends EventEmitter {
       for (const [_workerId, state] of this.clusterWorkers) {
         if (state.pid) {
           try {
-            const stats = await pidusage(state.pid);
+            const stats = await getProcessStats(state.pid);
             state.memory = stats.memory;
             state.cpu = stats.cpu;
           } catch {
@@ -1233,6 +1231,7 @@ export class ManagedProcess extends EventEmitter {
       watch: this.config.watch,
       sticky: this.config.sticky,
       port: this.config.port ?? this.detectedPort,
+      host: this.config.sticky ? stickyHost(this.config.host) : undefined,
     };
   }
 
@@ -1293,6 +1292,28 @@ export class ManagedProcess extends EventEmitter {
     if (this.detectedPort === undefined) return true;
     if (this.config.execMode === ExecMode.FORK) return this.forkReady;
     return Array.from(this.clusterWorkers.values()).some((worker) => worker.ready);
+  }
+
+  private noteListening(where: unknown): void {
+    const { port, address } = (where ?? {}) as { port?: number; address?: null | string };
+    if (!port) return;
+    this.detectedPort ??= port;
+    if (port === this.detectedPort) this.detectedAddress = address ?? undefined;
+  }
+
+  /**
+   * IP address for requests from this host to the port of the process. Not `localhost`:
+   * that stands for two addresses, and another user can listen on the one the app
+   * does not use.
+   */
+  getLocalHost(): string {
+    // With sticky sessions the port belongs to the balancer, not to the workers
+    if (this.config.sticky && this.config.execMode === ExecMode.CLUSTER) {
+      return stickyLocalHost(this.config.host);
+    }
+    const port = this.config.port ?? this.detectedPort;
+    const address = port === this.detectedPort ? this.detectedAddress : undefined;
+    return !address || address === '0.0.0.0' || address === '::' ? '127.0.0.1' : address;
   }
 
   isRunning(): boolean {

@@ -2,7 +2,7 @@ import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/p
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, statSync, watchFile, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs';
 import { BlockList, isIP, isIPv4 } from 'node:net';
 import { dirname } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
@@ -50,7 +50,9 @@ export type McpKey = z.infer<typeof mcpKeySchema>;
 
 // In-memory config cache
 let cachedConfig: McpConfig | null = null;
-let watching = false;
+/** Running HTTP servers, which need the file to be watched. */
+let watchers = 0;
+let handlesSighup = false;
 
 /**
  * Load and validate the MCP config from ~/.orkify/mcp.yml.
@@ -84,25 +86,38 @@ export function loadMcpConfig(configPath: string = MCP_CONFIG_FILE): McpConfig {
   return config;
 }
 
+function forgetConfig(): void {
+  cachedConfig = null;
+}
+
+function onSighup(): void {
+  forgetConfig();
+  console.error('MCP config cache cleared (SIGHUP)');
+}
+
 /**
- * Start watching the config file for changes and listen for SIGHUP to reload.
- * Called once when the HTTP server starts.
+ * Watch the config file for changes for as long as an HTTP server runs, and reload it
+ * on SIGHUP. Returns a function that ends the watching and forgets the keys.
  */
-export function startConfigWatcher(): void {
-  if (watching) return;
-  watching = true;
+export function startConfigWatcher(): () => void {
+  // Stays: without a handler, the signal would end the daemon
+  if (!handlesSighup) process.on('SIGHUP', onSighup);
+  handlesSighup = true;
 
-  // Reload on SIGHUP
-  process.on('SIGHUP', () => {
-    cachedConfig = null;
-    console.error('MCP config cache cleared (SIGHUP)');
-  });
+  if (watchers++ === 0) {
+    // watchFile uses stat polling, so it works even if the file doesn't exist
+    // yet — the callback fires when the file is created.
+    watchFile(MCP_CONFIG_FILE, { interval: 2000 }, forgetConfig);
+  }
 
-  // Reload on file change. watchFile uses stat polling, so it works even if
-  // the file doesn't exist yet — the callback fires when the file is created.
-  watchFile(MCP_CONFIG_FILE, { interval: 2000 }, () => {
-    cachedConfig = null;
-  });
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (--watchers > 0) return;
+    unwatchFile(MCP_CONFIG_FILE, forgetConfig);
+    forgetConfig();
+  };
 }
 
 interface KeyRules {

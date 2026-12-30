@@ -11,6 +11,7 @@ import type {
   SavedState,
   UpPayload,
 } from '../types/index.js';
+import { assertStickyHost } from '../cluster/sticky-host.js';
 import {
   DEFAULT_LOG_MAX_AGE,
   DEFAULT_LOG_MAX_FILES,
@@ -51,6 +52,7 @@ export class Orchestrator extends EventEmitter {
     if (!existsSync(script)) {
       throw new Error(`Script not found: ${script}`);
     }
+    assertStickyHost(payload.host);
 
     const rawWorkers = payload.workers ?? DEFAULT_WORKERS;
     const workerCount = rawWorkers === 0 ? cpus().length : rawWorkers;
@@ -74,6 +76,7 @@ export class Orchestrator extends EventEmitter {
       restartDelay: payload.restartDelay ?? DEFAULT_RESTART_DELAY,
       sticky: payload.sticky || false,
       port: payload.port,
+      host: payload.host,
       reloadRetries: payload.reloadRetries ?? DEFAULT_RELOAD_RETRIES,
       healthCheck: payload.healthCheck,
       logMaxSize: payload.logMaxSize ?? DEFAULT_LOG_MAX_SIZE,
@@ -313,6 +316,7 @@ export class Orchestrator extends EventEmitter {
           restartDelay: config.restartDelay,
           sticky: config.sticky,
           port: config.port,
+          host: config.host,
           reloadRetries: config.reloadRetries,
           healthCheck: config.healthCheck,
           logMaxSize: config.logMaxSize,
@@ -410,6 +414,7 @@ export class Orchestrator extends EventEmitter {
         restartDelay: config.restartDelay,
         sticky: config.sticky,
         port: config.port,
+        host: config.host,
         reloadRetries: config.reloadRetries,
         healthCheck: config.healthCheck,
         logMaxSize: config.logMaxSize,
@@ -497,6 +502,7 @@ export class Orchestrator extends EventEmitter {
       'args',
       'sticky',
       'port',
+      'host',
       'healthCheck',
       'reloadRetries',
       'watch',
@@ -568,6 +574,11 @@ export class Orchestrator extends EventEmitter {
 
   getCronSecret(name: string): string | undefined {
     return this.getProcessByName(name)?.cronSecret;
+  }
+
+  /** IP address at which this host reaches the port of the process. */
+  getLocalHost(name: string): string {
+    return this.getProcessByName(name)?.getLocalHost() ?? '127.0.0.1';
   }
 
   /** Whether requests to the port of this process currently reach the process. */

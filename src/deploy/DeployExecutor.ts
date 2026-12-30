@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -12,8 +11,6 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { Orchestrator } from '../daemon/Orchestrator.js';
 import type { TelemetryReporter } from '../telemetry/TelemetryReporter.js';
 import type {
@@ -30,6 +27,7 @@ import { detectFramework } from '../detect/framework.js';
 import { ensurePrivateDir } from '../private-files.js';
 import { parseSecrets, requestDeployApi } from './api.js';
 import { getOrkifyConfig } from './config.js';
+import { downloadArtifact } from './download.js';
 import {
   type DeployMeta,
   readCurrentLink,
@@ -256,15 +254,8 @@ export class DeployExecutor {
     }
   }
 
-  private async download(url: string, destPath: string): Promise<void> {
-    const response = await fetch(url);
-    if (!response.ok || !response.body) {
-      throw new Error(`Download failed: ${response.status}`);
-    }
-
-    const fileStream = createWriteStream(destPath, { mode: 0o600 });
-    const nodeStream = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream);
-    await pipeline(nodeStream, fileStream);
+  private download(url: string, destPath: string): Promise<void> {
+    return downloadArtifact(url, destPath, this.cmd.sizeBytes);
   }
 
   private async verifySha256(filePath: string, expected: string): Promise<void> {

@@ -132,7 +132,7 @@ describe('TelemetryReporter request limits', () => {
       emitter.emit('worker:error:captured', {
         processName: 'app',
         workerId: 0,
-        error: { message: `e${i}`, timestamp: i + 1 },
+        error: { errorType: 'uncaughtException', message: `e${i}` },
       });
       emitter.emit('log', { processName: 'app', workerId: i % 500, type: 'out', data: `l${i}` });
     }

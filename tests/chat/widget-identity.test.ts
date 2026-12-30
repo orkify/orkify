@@ -125,3 +125,84 @@ describe('visitor hash', () => {
     }
   });
 });
+
+/** Finding the thread of a signed-in visitor in a browser that does not know it yet. */
+describe('thread lookup', () => {
+  const lookups = (widget: Widget) =>
+    widget.requests.filter(({ url }) => url.includes('/api/chat/thread'));
+  const stored = (widget: Widget, key: string) =>
+    (widget.window.localStorage as { getItem(key: string): null | string }).getItem(key);
+
+  it('sends the address and the hash in the body of a POST request', async () => {
+    const widget = await openWidget({ attributes: PRESET });
+    const [lookup, ...more] = lookups(widget);
+    expect(more).toEqual([]);
+    expect(lookup.method).toBe('POST');
+    expect(lookup.url).toBe('https://orkify.test/api/chat/thread?widgetKey=wk_x');
+    expect(lookup.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(JSON.parse(String(lookup.body))).toEqual({
+      widgetKey: 'wk_x',
+      visitorEmail: EMAIL,
+      visitorHash: HASH,
+    });
+  });
+
+  it('never puts the address or the hash into a URL', async () => {
+    const special = { ...PRESET, 'data-visitor-email': 'ann+shop@example.com' };
+    const widget = await openWidget({ attributes: special });
+    await sendText(widget);
+    await sendFile(widget);
+    expect(widget.requests.length).toBeGreaterThan(3);
+    for (const { url } of widget.requests) {
+      const text = decodeURIComponent(url);
+      expect(text).not.toContain('ann+shop@example.com');
+      expect(text).not.toContain('example.com');
+      expect(text).not.toContain(HASH);
+      expect(text).not.toMatch(/visitor(Email|Hash|Name)/);
+    }
+  });
+
+  it('uses the thread it was given', async () => {
+    const widget = await openWidget({
+      attributes: PRESET,
+      fetch: (url) =>
+        url.includes('/api/chat/thread') ? Response.json({ threadId: 'restored' }) : undefined,
+    });
+    expect(stored(widget, `orkify_chat_wk_x_${EMAIL}_thread`)).toBe('restored');
+    await sendText(widget);
+    expect(sent(widget, '/api/chat/send')[0].threadId).toBe('restored');
+  });
+
+  it.each([
+    ['there is none', () => Response.json({ threadId: null })],
+    ['the server refuses', () => Response.json({ error: 'Forbidden' }, { status: 403 })],
+    ['the server does not know POST yet', () => new Response('', { status: 405 })],
+    ['the answer is not JSON', () => new Response('<html>', { status: 200 })],
+  ])('starts without a thread when %s', async (_label, answer) => {
+    const widget = await openWidget({
+      attributes: PRESET,
+      fetch: (url) => (url.includes('/api/chat/thread') ? answer() : undefined),
+    });
+    expect(stored(widget, `orkify_chat_wk_x_${EMAIL}_thread`)).toBeNull();
+    expect(widget.find('.orkify-launcher')).toBeTruthy();
+    await sendText(widget);
+    expect(sent(widget, '/api/chat/send')[0].threadId).toBeNull();
+  });
+
+  it('is skipped when the browser already knows the thread', async () => {
+    const widget = await openWidget({
+      attributes: PRESET,
+      storage: { [`orkify_chat_wk_x_${EMAIL}_thread`]: 'known' },
+    });
+    expect(lookups(widget)).toEqual([]);
+  });
+
+  it.each([
+    ['no hash', { 'data-visitor-name': 'Ann', 'data-visitor-email': EMAIL }],
+    ['no address', { 'data-visitor-hash': HASH }],
+    ['no visitor', {}],
+  ])('is skipped with %s', async (_label, attributes) => {
+    const widget = await openWidget({ attributes, storage: { orkify_chat_wk_x_thread: '' } });
+    expect(lookups(widget)).toEqual([]);
+  });
+});

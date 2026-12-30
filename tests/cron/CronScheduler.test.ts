@@ -1,3 +1,5 @@
+import type { AddressInfo } from 'node:net';
+import { createServer, type Server } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessInfo } from '../../src/types/index.js';
 import {
@@ -94,6 +96,7 @@ describe('CronScheduler', () => {
   let mockOrchestrator: {
     list: ReturnType<typeof vi.fn>;
     getCronSecret: ReturnType<typeof vi.fn>;
+    getLocalHost: ReturnType<typeof vi.fn>;
     isServing: ReturnType<typeof vi.fn>;
   };
   let mockFetch: ReturnType<typeof vi.fn>;
@@ -104,6 +107,7 @@ describe('CronScheduler', () => {
     mockOrchestrator = {
       list: vi.fn().mockReturnValue([]),
       getCronSecret: vi.fn().mockReturnValue(undefined),
+      getLocalHost: vi.fn().mockReturnValue('127.0.0.1'),
       isServing: vi.fn().mockReturnValue(true),
     };
 
@@ -136,7 +140,7 @@ describe('CronScheduler', () => {
 
       expect(mockFetch).toHaveBeenCalled();
       const [url, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
-      expect(url).toBe('http://localhost:3000/ping');
+      expect(url).toBe('http://127.0.0.1:3000/ping');
       expect(opts.method).toBe('GET');
       expect((opts.headers as Record<string, string>)['Authorization']).toBe('Bearer s3cret');
     });
@@ -187,6 +191,48 @@ describe('CronScheduler', () => {
   // -- tick / dispatch -----------------------------------------------------
 
   describe('tick + dispatch', () => {
+    it.each([
+      ['127.0.0.1', '::1'],
+      ['::1', '127.0.0.1'],
+    ])(
+      'the secret reaches the app on %s, not another program on %s',
+      async (appHost, otherHost) => {
+        // Real requests: only the schedule runs on fake time
+        vi.unstubAllGlobals();
+        scheduler.shutdown();
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+        scheduler = new CronScheduler(
+          mockOrchestrator as unknown as ConstructorParameters<typeof CronScheduler>[0]
+        );
+        const seen: string[] = [];
+        const listen = (host: string, port: number) =>
+          new Promise<Server>((resolve, reject) => {
+            const server = createServer((req, res) => {
+              seen.push(`${host} ${req.headers.authorization}`);
+              res.end();
+            });
+            server.once('error', reject);
+            server.listen(port, host, () => resolve(server));
+          });
+        const app = await listen(appHost, 0);
+        const { port } = app.address() as AddressInfo;
+        const other = await listen(otherHost, port);
+        try {
+          mockOrchestrator.list.mockReturnValue([{ name: 'web', port }] as ProcessInfo[]);
+          mockOrchestrator.getCronSecret.mockReturnValue('s3cret');
+          mockOrchestrator.getLocalHost.mockReturnValue(appHost);
+          scheduler.register('web', [{ schedule: '* * * * *', path: '/ping' }]);
+          vi.advanceTimersByTime(90_000);
+          await vi.waitFor(() => expect(seen).not.toHaveLength(0));
+          expect(new Set(seen)).toEqual(new Set([`${appHost} Bearer s3cret`]));
+        } finally {
+          app.close();
+          other.close();
+        }
+      }
+    );
+
     it('skips dispatch when process has no port', async () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       mockOrchestrator.list.mockReturnValue([

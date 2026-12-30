@@ -20,6 +20,7 @@ import { CachePrimary } from '@orkify/cache/primary';
 import cluster, { type Worker } from 'node:cluster';
 import { type Server } from 'node:net';
 import { CACHE_FLUSH_TIMEOUT, METRICS_PROBE_IMPORT } from '../constants.js';
+import { stickyHost, stickyLocalHost, urlHost } from './sticky-host.js';
 import { createStickyServer, encodeFirstData, StickySessions } from './sticky.js';
 
 // Force round-robin scheduling on all platforms
@@ -45,6 +46,7 @@ const STICKY_PORT = process.env.ORKIFY_STICKY_PORT
   : process.env.PORT
     ? parseInt(process.env.PORT, 10)
     : null;
+const STICKY_HOST = stickyHost(process.env.ORKIFY_STICKY_HOST);
 const SCRIPT_ARGS: string[] = process.env.ORKIFY_ARGS ? JSON.parse(process.env.ORKIFY_ARGS) : [];
 const HEALTH_CHECK = process.env.ORKIFY_HEALTH_CHECK || null;
 const HEALTH_PORT = process.env.ORKIFY_PORT ? parseInt(process.env.ORKIFY_PORT, 10) : null;
@@ -549,7 +551,9 @@ async function restartWorker(slotId: number): Promise<void> {
 }
 
 async function checkHealth(port: number, path: string): Promise<void> {
-  const url = `http://localhost:${port}${path}`;
+  // With sticky sessions the port belongs to the balancer, which has one address
+  const host = STICKY && STICKY_PORT === port ? urlHost(stickyLocalHost(STICKY_HOST)) : 'localhost';
+  const url = `http://${host}:${port}${path}`;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
@@ -620,7 +624,7 @@ async function shutdown(): Promise<void> {
 
 // Sticky session support - intercept connections and route by session
 // Uses the same message format as @socket.io/sticky for compatibility
-function setupStickyServer(port: number): void {
+function setupStickyServer(port: number, host: string): void {
   let currentIndex = 0;
 
   const server = createStickyServer((socket, buffer) => {
@@ -662,8 +666,8 @@ function setupStickyServer(port: number): void {
     log(`Sticky balancer error: ${err.message}`);
   });
 
-  server.listen(port, () => {
-    log(`Sticky balancer listening on port ${port}`);
+  server.listen(port, host, () => {
+    log(`Sticky balancer listening on ${urlHost(host)}:${port}`);
   });
 }
 
@@ -738,7 +742,7 @@ process.on('SIGINT', shutdown);
 
   // Setup sticky server if enabled
   if (STICKY && STICKY_PORT) {
-    setupStickyServer(STICKY_PORT);
+    setupStickyServer(STICKY_PORT, STICKY_HOST);
   }
 
   // Signal to daemon that primary is ready

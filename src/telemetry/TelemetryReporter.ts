@@ -34,9 +34,11 @@ import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { getMachineId } from '../machine-id.js';
 import { computeFingerprint, parseFunctionName } from '../probe/compute-fingerprint.js';
 import { resolveSourceMaps } from '../probe/resolve-sourcemaps.js';
-import { truncate } from '../truncate.js';
+import { truncate, truncateStart } from '../truncate.js';
+import { normalizeError } from './normalize-error.js';
 import { fitPayloadToBudget } from './payload-budget.js';
 import { limitPayload, type TelemetryBatch } from './payload-limits.js';
+import { SuspectBatches, type SuspectItems } from './SuspectBatches.js';
 
 interface CapturedError {
   processName: string;
@@ -46,6 +48,19 @@ interface CapturedError {
 
 /** Statuses meaning "this exact body is unacceptable" — retrying it can never succeed. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
+/** Statuses that say nothing about the payload: the key is not accepted, or not right now. */
+const UNRELATED_STATUSES = new Set([401, 403, 429]);
+/** Once sends failed for this long, the payload itself can be the reason: the third flush. */
+const SUSPECT_AFTER = 1.5 * TELEMETRY_METRICS_INTERVAL;
+/** Extra requests per flush to find an item the server refuses. The server has a rate limit. */
+const MAX_EXTRA_REQUESTS = 3;
+
+/**
+ * - `rejected`: the server does not accept this payload
+ * - `failed`: the server has an error or cannot be reached
+ * - `blocked`: the server does not accept anything right now
+ */
+type SendResult = 'blocked' | 'failed' | 'ok' | 'rejected';
 
 /** Keep only the positions. The fields stay, because the server expects them. */
 function withoutSourceLines(frames: null | SourceContextFrame[]): null | SourceContextFrame[] {
@@ -53,6 +68,19 @@ function withoutSourceLines(frames: null | SourceContextFrame[]): null | SourceC
   return frames.map(({ file, line, column }) => {
     return { file, line, column, pre: [], target: '', post: [] };
   });
+}
+
+/** The parts of a payload the server can refuse. */
+function batchOf(payload: TelemetryPayload): SuspectItems {
+  const { events, metrics, errors, logs, alerts = [], deployStatus } = payload;
+  return {
+    events,
+    metrics,
+    errors,
+    logs,
+    alerts,
+    deployStatus: deployStatus ? [deployStatus] : [],
+  };
 }
 
 export class TelemetryReporter extends EventEmitter {
@@ -75,9 +103,15 @@ export class TelemetryReporter extends EventEmitter {
   private configStore: ConfigStore | null;
   private alertEvaluator: AlertEvaluator | null;
   private mcpCapable = false;
+  /** Items of payloads the server refused, see `isolate`. */
+  private suspects = new SuspectBatches();
+  private isolating = false;
+  /** Time of the first failed send since the last one that arrived. */
+  private failingSince: null | number = null;
   private rateLimitedStreak = false;
   private subscriptionInactiveStreak = false;
   private payloadRejectedStreak = false;
+  private itemRefusedStreak = false;
   private limitExceededStreak = false;
   private invalidResponseStreak = false;
   /** Previous cumulative cache counters per worker — keyed by "processName:workerId" */
@@ -202,7 +236,7 @@ export class TelemetryReporter extends EventEmitter {
           ring = [];
           processRings.set(data.workerId, ring);
         }
-        ring.push(data.data);
+        ring.push(truncateStart(data.data, TELEMETRY_LOG_MAX_LINE_LENGTH));
         if (ring.length > TELEMETRY_LOG_RING_SIZE) {
           ring.shift();
         }
@@ -255,26 +289,15 @@ export class TelemetryReporter extends EventEmitter {
   }
 
   private addError(data: CapturedError): void {
-    const err = data.error;
-    const lastLogs = this.getWorkerLogs(data.processName, data.workerId);
-    const message = (err.message as string) || '';
+    const error = normalizeError(data.error);
+    if (!error) throw new Error('unknown type');
+    const { message } = error;
     const errorEvent: TelemetryErrorEvent = {
+      ...error,
       processName: data.processName,
       workerId: data.workerId,
-      timestamp: (err.timestamp as number) || Date.now(),
-      errorType: err.errorType as TelemetryErrorEvent['errorType'],
-      name: (err.name as string) || 'Error',
-      message,
-      stack: (err.stack as string) || '',
-      fingerprint: (err.fingerprint as string) || '',
-      sourceContext: (err.sourceContext as TelemetryErrorEvent['sourceContext']) || null,
-      topFrame: (err.topFrame as TelemetryErrorEvent['topFrame']) || null,
-      diagnostics: (err.diagnostics as TelemetryErrorEvent['diagnostics']) || null,
-      nodeVersion: (err.nodeVersion as string) || '',
-      pid: (err.pid as number) || 0,
-      lastLogs,
-      url: (err.url as string) || undefined,
-      userAgent: (err.userAgent as string) || undefined,
+      fingerprint: '',
+      lastLogs: this.getWorkerLogs(data.processName, data.workerId),
     };
 
     // Resolve source maps for bundled/minified code
@@ -436,36 +459,19 @@ export class TelemetryReporter extends EventEmitter {
       metricsToSend.length === 0 &&
       errorsToSend.length === 0 &&
       logsToSend.length === 0 &&
-      alertsToSend.length === 0
+      alertsToSend.length === 0 &&
+      this.suspects.size === 0
     ) {
       return;
     }
 
-    const daemonStatus = this.orchestrator.getDaemonStatus();
     const payload: TelemetryPayload = {
-      daemonPid: daemonStatus.pid,
-      daemonUptime: daemonStatus.uptime,
-      hostname: this.hostName,
-      agentName: this.agentName,
-      machineId: this.machineId,
-      host: this.hostInfo,
+      ...this.emptyPayload(),
       events: eventsToSend,
       metrics: metricsToSend,
       errors: errorsToSend,
       logs: logsToSend,
-      sentAt: Date.now(),
     };
-
-    // Include config hash for sync
-    const configHash = this.configStore?.getHash();
-    if (configHash !== undefined) {
-      payload.configHash = configHash;
-    }
-
-    // Include MCP capability flag
-    if (this.mcpCapable) {
-      payload.mcpCapable = true;
-    }
 
     // Include alert events
     if (alertsToSend.length > 0) {
@@ -491,16 +497,13 @@ export class TelemetryReporter extends EventEmitter {
     // resent forever — blocking ALL telemetry, heartbeats included.
     const fitted = fitPayloadToBudget(limited, TELEMETRY_MAX_PAYLOAD_BYTES);
     const sent = fitted.payload;
-    if (fitted.droppedLogs > 0 || fitted.slimmedErrors > 0 || fitted.droppedErrors > 0) {
-      const counts = {
-        droppedLogs: fitted.droppedLogs,
-        slimmedErrors: fitted.slimmedErrors,
-        droppedErrors: fitted.droppedErrors,
-      };
+    const { droppedLogs, slimmedErrors, slimmedEvents, droppedErrors } = fitted;
+    const counts = { droppedLogs, slimmedErrors, slimmedEvents, droppedErrors };
+    if (Object.values(counts).some((count) => count > 0)) {
       console.warn(
         `Telemetry payload exceeded ${TELEMETRY_MAX_PAYLOAD_BYTES} bytes — trimmed ` +
-          `${counts.droppedLogs} log line(s), slimmed ${counts.slimmedErrors} error(s), ` +
-          `dropped ${counts.droppedErrors} error(s).`
+          `${counts.droppedLogs} log line(s), slimmed ${counts.slimmedErrors} error(s) and ` +
+          `${counts.slimmedEvents} event(s), dropped ${counts.droppedErrors} error(s).`
       );
       const trimmedEvent: TelemetryEvent = {
         type: 'telemetry:payload_trimmed',
@@ -515,6 +518,115 @@ export class TelemetryReporter extends EventEmitter {
       }
     }
 
+    // As long as the server refuses an item, new ones of its kind are sent separately
+    const held = this.holdBack(sent);
+
+    const result = await this.send(sent);
+    if (result === 'failed') this.failingSince ??= Date.now();
+    const suspicious =
+      result === 'rejected' ||
+      (result === 'failed' && Date.now() - (this.failingSince ?? 0) >= SUSPECT_AFTER);
+
+    let dropped = droppedAlerts;
+    if (result === 'ok') {
+      this.failingSince = null;
+      this.payloadRejectedStreak = false;
+      dropped += this.restoreBuffers(overflow);
+    } else if (suspicious) {
+      dropped += this.restoreBuffers(overflow) + this.suspects.add(batchOf(sent));
+    } else {
+      dropped += this.restoreBuffers(overflow, sent);
+      this._deployStatus ??= sent.deployStatus ?? null;
+    }
+    dropped += this.suspects.add(held);
+    if (result === 'ok' && dropped + shortened === 0) this.limitExceededStreak = false;
+    this.warnLimitExceeded(dropped, shortened);
+    if (result === 'ok' || suspicious) await this.isolate(result === 'ok');
+  }
+
+  /** A payload that carries no telemetry. It is enough to get commands and config. */
+  private emptyPayload(): TelemetryPayload {
+    const daemonStatus = this.orchestrator.getDaemonStatus();
+    const payload: TelemetryPayload = {
+      daemonPid: daemonStatus.pid,
+      daemonUptime: daemonStatus.uptime,
+      hostname: this.hostName,
+      agentName: this.agentName,
+      machineId: this.machineId,
+      host: this.hostInfo,
+      events: [],
+      metrics: [],
+      errors: [],
+      logs: [],
+      sentAt: Date.now(),
+    };
+
+    // Include config hash for sync
+    const configHash = this.configStore?.getHash();
+    if (configHash !== undefined) payload.configHash = configHash;
+    if (this.mcpCapable) payload.mcpCapable = true;
+    return payload;
+  }
+
+  /** Take the kinds of items out of the payload of which one is known to be refused. */
+  private holdBack(payload: TelemetryPayload): Partial<SuspectItems> {
+    const held: Partial<SuspectItems> = {};
+    for (const kind of ['events', 'metrics', 'errors', 'logs', 'alerts'] as const) {
+      if (!this.suspects.isRefused(kind)) continue;
+      Object.assign(held, { [kind]: payload[kind] ?? [] });
+      if (kind === 'alerts') delete payload.alerts;
+      else payload[kind] = [];
+    }
+    if (payload.deployStatus && this.suspects.isRefused('deployStatus')) {
+      held.deployStatus = [payload.deployStatus];
+      delete payload.deployStatus;
+    }
+    return held;
+  }
+
+  /**
+   * Find out which items the server refuses, a few requests per flush. `healthy`: the
+   * server has just accepted a payload. If not, an empty one tells whether the last
+   * payload was the reason or the server is down. It also keeps commands and config
+   * sync going.
+   */
+  private async isolate(healthy: boolean): Promise<void> {
+    if (this.isolating) return;
+    this.isolating = true;
+    let refused = 0;
+    try {
+      let requests = MAX_EXTRA_REQUESTS;
+      if (!healthy) {
+        requests--;
+        if ((await this.send(this.emptyPayload())) !== 'ok') return;
+      }
+      while (requests-- > 0) {
+        const batch = this.suspects.take(Date.now());
+        if (!batch) break;
+        const items = batch.kind === 'deployStatus' ? batch.items[0] : batch.items;
+        const result = await this.send({ ...this.emptyPayload(), [batch.kind]: items }, true);
+        if (result === 'blocked') {
+          this.suspects.putBack(batch);
+          break;
+        }
+        if (result !== 'ok') {
+          refused += this.suspects.refuse(batch, result === 'rejected', Date.now());
+        }
+      }
+    } finally {
+      this.isolating = false;
+      if (refused > 0 && !this.itemRefusedStreak) {
+        console.warn(
+          `Dropped ${refused} telemetry item(s) the dashboard does not accept. ` +
+            'Not logged again until a batch is accepted completely.'
+        );
+      }
+      this.itemRefusedStreak = refused > 0 || (this.itemRefusedStreak && this.suspects.size > 0);
+    }
+  }
+
+  /** `quiet`: it is known already that the server refuses something in it. */
+  private async send(payload: TelemetryPayload, quiet = false): Promise<SendResult> {
     try {
       const response = await fetch(`${this.config.apiHost}/api/v1/ingest/telemetry`, {
         method: 'POST',
@@ -522,65 +634,63 @@ export class TelemetryReporter extends EventEmitter {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.config.apiKey}`,
         },
-        body: JSON.stringify(sent),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(TELEMETRY_REQUEST_TIMEOUT),
       });
+      if (!response.ok) return await this.handleRefusal(response, quiet);
 
-      if (!response.ok) {
-        const body = await response.text().catch(() => '');
-        if (response.status === 429) {
-          const retryAfter = response.headers.get('Retry-After') ?? 'unknown';
-          console.warn(
-            `Telemetry rate-limited by server (429). Retry-After: ${retryAfter}s. ` +
-              `Buffer preserved for next tick.`
-          );
-          // Emit ONE event per rate-limit streak (transition healthy→limited).
-          // Without this, a CLI stuck above the limit would emit one event per
-          // 10s tick and flood operator notifications when the streak ends.
-          if (!this.rateLimitedStreak) {
-            this.rateLimitedStreak = true;
-            this.events.push({
-              type: 'telemetry:rate_limited',
-              processName: '__agent__',
-              timestamp: Date.now(),
-              details: { retryAfter, status: 429 },
-            });
-          }
-        } else if (REJECTED_PAYLOAD_STATUSES.has(response.status)) {
-          // The server will never accept THIS batch — resending it would wedge
-          // telemetry forever. Drop it (warn once per streak); the next tick
-          // carries fresh data.
-          if (!this.payloadRejectedStreak) {
-            this.payloadRejectedStreak = true;
-            console.error(
-              `Telemetry batch rejected (${response.status} ${response.statusText}) — dropping it. ${body}`
-            );
-          }
-          this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow), shortened);
-          return;
-        } else {
-          console.error(
-            `Telemetry flush failed: ${response.status} ${response.statusText} ${body}`
-          );
-        }
-        this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow, sent), shortened);
-      } else {
-        const dropped = droppedAlerts + this.restoreBuffers(overflow);
-        if (dropped + shortened === 0) this.limitExceededStreak = false;
-        this.warnLimitExceeded(dropped, shortened);
-        this.rateLimitedStreak = false;
-        this.payloadRejectedStreak = false;
-        // The telemetry has arrived: from here on nothing may count as a failed send
-        try {
-          this.applyResponse(await response.json());
-        } catch (err) {
-          this.warnInvalidResponse([err instanceof Error ? err.message : String(err)]);
-        }
+      this.rateLimitedStreak = false;
+      // The telemetry has arrived: from here on nothing may count as a failed send
+      try {
+        this.applyResponse(await response.json());
+      } catch (err) {
+        this.warnInvalidResponse([err instanceof Error ? err.message : String(err)]);
       }
+      return 'ok';
     } catch (err) {
       console.error('Telemetry flush error:', err instanceof Error ? err.message : err);
-      this.warnLimitExceeded(droppedAlerts + this.restoreBuffers(overflow, sent), shortened);
+      return 'failed';
     }
+  }
+
+  private async handleRefusal(response: Response, quiet: boolean): Promise<SendResult> {
+    const { status, statusText } = response;
+    const body = await response.text().catch(() => '');
+    if (status === 429) {
+      this.warnRateLimited(response.headers.get('Retry-After') ?? 'unknown');
+      return 'blocked';
+    }
+    if (REJECTED_PAYLOAD_STATUSES.has(status)) {
+      // Resending THIS payload would wedge telemetry forever: its items are sent in
+      // smaller batches (see `isolate`). Warn once per streak.
+      if (!quiet && !this.payloadRejectedStreak) {
+        this.payloadRejectedStreak = true;
+        console.error(
+          `Telemetry batch rejected (${status} ${statusText}) — sending its items separately. ${body}`
+        );
+      }
+      return 'rejected';
+    }
+    if (!quiet) console.error(`Telemetry flush failed: ${status} ${statusText} ${body}`);
+    return UNRELATED_STATUSES.has(status) ? 'blocked' : 'failed';
+  }
+
+  private warnRateLimited(retryAfter: string): void {
+    console.warn(
+      `Telemetry rate-limited by server (429). Retry-After: ${retryAfter}s. ` +
+        `Buffer preserved for next tick.`
+    );
+    // Emit ONE event per rate-limit streak (transition healthy→limited).
+    // Without this, a CLI stuck above the limit would emit one event per
+    // 10s tick and flood operator notifications when the streak ends.
+    if (this.rateLimitedStreak) return;
+    this.rateLimitedStreak = true;
+    this.events.push({
+      type: 'telemetry:rate_limited',
+      processName: '__agent__',
+      timestamp: Date.now(),
+      details: { retryAfter, status: 429 },
+    });
   }
 
   /** Act on what the server sent back: pending commands, config sync, notices. */

@@ -11,6 +11,9 @@ export interface StackFrame {
   column: number;
 }
 
+/** Largest line or column of a frame. No source file comes near it. */
+const MAX_POSITION = 10_000_000;
+
 /**
  * Read `file:line:column` from a V8 stack line such as `at fn (file:1:2)`.
  * Takes the line apart step by step: anyone can send a stack, and one regex for
@@ -29,7 +32,10 @@ export function parseFrameLocation(line: string): null | StackFrame {
   const location = (gap === -1 ? '' : rest.slice(gap).trimStart()) || rest;
   const file = location.replace(/^\(/, '');
   if (!file) return null;
-  return { file, line: parseInt(position[1], 10), column: parseInt(position[2], 10) };
+  const lineNumber = parseInt(position[1], 10);
+  const column = parseInt(position[2], 10);
+  if (lineNumber > MAX_POSITION || column > MAX_POSITION) return null;
+  return { file, line: lineNumber, column };
 }
 
 /** URL schemes that indicate browser internals (skipped). */

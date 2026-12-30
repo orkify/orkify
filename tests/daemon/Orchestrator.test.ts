@@ -247,6 +247,16 @@ describe('Orchestrator', () => {
       expect(orkify.list()).toEqual([]);
     });
 
+    it('refuses a sticky host that is not an IP address', async () => {
+      const script = join(tempDir, 'host.js');
+      writeFileSync(script, '');
+      const orkify = new Orchestrator();
+      await expect(
+        orkify.up({ script, cwd: tempDir, sticky: true, port: 3000, host: 'example.com' })
+      ).rejects.toThrow('--host must be an IP address');
+      expect(orkify.list()).toEqual([]);
+    });
+
     it('checks the default name as well', async () => {
       const script = join(tempDir, 'a\u200bb.js');
       writeFileSync(script, '');

@@ -51,6 +51,71 @@ describe('stripControls', () => {
   });
 });
 
+/** The former implementation: right, but slow for long input. */
+/* eslint-disable no-control-regex */
+function referenceStripControls(text: string): string {
+  return text
+    .replace(
+      /(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[0-OQ-WYZ\\`-~]/g,
+      ''
+    )
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+}
+/* eslint-enable no-control-regex */
+
+describe('long input', () => {
+  const MB = 1024 * 1024;
+
+  /** Time for `input` in relation to harmless text of the same length, so the machine does not matter. */
+  function slowdown(fn: (text: string) => string, input: string): number {
+    const time = (text: string) => {
+      const start = performance.now();
+      fn(text);
+      return performance.now() - start;
+    };
+    const harmless = 'one line of text\n\x1b[31m'.repeat(input.length / 22);
+    time(harmless); // warm up
+    return time(input) / Math.max(time(harmless), 1);
+  }
+
+  it.each(['\x90', '\x98', '\x9d', '\x9e', '\x9f', '\x1b]', '\x1bP', '\x9b', '\x1b[', '\x1b '])(
+    'takes time in proportion to its length for %j',
+    { timeout: 600_000 },
+    (chars) => {
+      // 64 KB show the problem already, 1 MB would run for many minutes
+      const small = chars.repeat((64 * 1024) / chars.length);
+      expect(slowdown(stripControls, small)).toBeLessThan(200);
+      expect(slowdown(stripControls, chars.repeat(MB / chars.length))).toBeLessThan(200);
+    }
+  );
+
+  it(
+    'printableLog takes time in proportion to the number of line breaks',
+    { timeout: 60_000 },
+    () => {
+      const lines = (count: number) => `\x1b[31m${'\n'.repeat(count)}x`;
+      expect(slowdown(printableLog, lines(64 * 1024))).toBeLessThan(200);
+      expect(slowdown(printableLog, lines(MB))).toBeLessThan(200);
+      expect(printableLog('\x1b[31ma\n\nb\n\n')).toBe('\x1b[31ma\n\nb\x1b[0m\n\n');
+    }
+  );
+
+  it('gives the same result as the former expression', () => {
+    const parts = ['\x1b', '\x07', '\x9c', '\x90', '\x9d', '\x9b', '\r', '\n', ']', 'P', '[', '\\'];
+    parts.push('0', ';', 'm', ' ', '(', 'a', '\x1b]', '\x1b\\', '\x1b[31m');
+    let seed = 1;
+    for (let i = 0; i < 20_000; i++) {
+      let text = '';
+      for (let n = 0; n < 14; n++) {
+        seed = (seed * 48271) % 2147483647;
+        text += parts[seed % parts.length];
+      }
+      expect(stripControls(text)).toBe(referenceStripControls(text));
+    }
+  });
+});
+
 describe('printable', () => {
   it('shows control characters instead of sending them', () => {
     expect(printable('web\x1b[2J\r\n\x9b\u202e')).toBe('web\\x1b[2J\\x0d\\x0a\\x9b\\u{202e}');

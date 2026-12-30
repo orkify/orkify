@@ -62,6 +62,8 @@ function isRateLimited(client: string): boolean {
 
 const MAX_BODY_SIZE = 65_536; // 64 KB
 const MAX_STACK_LINES = 100;
+/** Reports are sent right away. A larger difference means the clock of the client is wrong. */
+const MAX_CLOCK_DIFFERENCE = 60 * 60 * 1000;
 
 const browserErrorSchema = z.object({
   name: z.string().max(256),
@@ -70,7 +72,10 @@ const browserErrorSchema = z.object({
   errorType: z.enum(['browser:error', 'browser:unhandledRejection']),
   url: z.string().max(2048),
   userAgent: z.string().max(512),
-  timestamp: z.number(),
+  timestamp: z.number().transform((time) => {
+    const now = Date.now();
+    return Math.abs(time - now) <= MAX_CLOCK_DIFFERENCE ? Math.trunc(time) : now;
+  }),
 });
 
 // ── Request Body ────────────────────────────────────────────────────────
