@@ -3,6 +3,7 @@ import type { Orchestrator } from '../daemon/Orchestrator.js';
 import type { TelemetryReporter } from '../telemetry/TelemetryReporter.js';
 import type { DeployCommand, TelemetryConfig } from '../types/index.js';
 import { getAgentName } from '../agent-name.js';
+import { deployCommandProblem, isDeployId } from '../config/schema.js';
 import { DeployExecutor } from './DeployExecutor.js';
 
 export class CommandPoller {
@@ -43,10 +44,15 @@ export class CommandPoller {
         return;
       }
 
-      const body = (await response.json()) as { commands: DeployCommand[] };
+      const body = (await response.json()) as { commands: (DeployCommand | null)[] };
 
       for (const cmd of body.commands) {
-        if (cmd.type === 'deploy') {
+        if (cmd?.type === 'deploy') {
+          const problem = deployCommandProblem(cmd);
+          if (problem) {
+            this.refuse(cmd, problem);
+            continue;
+          }
           const executor = new DeployExecutor(this.config, this.orchestrator, this.telemetry, cmd);
           // Execute asynchronously — status reported via telemetry
           executor.execute().catch((err) => {
@@ -58,6 +64,15 @@ export class CommandPoller {
       console.error(`Command poll error: ${(err as Error).message}`);
     } finally {
       this.polling = false;
+    }
+  }
+
+  private refuse({ deployId, targetId }: DeployCommand, problem: string): void {
+    const error = `Deploy command refused: ${problem}`;
+    console.error(error);
+    // Without an answer the dashboard would offer the same command at every poll
+    if (isDeployId(deployId) && isDeployId(targetId)) {
+      this.telemetry.setDeployStatus({ deployId, targetId, phase: 'failed', error });
     }
   }
 }

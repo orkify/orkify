@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync,
@@ -21,10 +21,15 @@ import type {
   TelemetryConfig,
 } from '../types/index.js';
 import { childEnv } from '../child-env.js';
-import { DEPLOY_CRASH_WINDOW_DEFAULT, ORKIFY_DEPLOYS_DIR } from '../constants.js';
+import {
+  DEPLOY_CRASH_WINDOW_DEFAULT,
+  DEPLOY_EXTRACT_TIMEOUT,
+  ORKIFY_DEPLOYS_DIR,
+} from '../constants.js';
 import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { detectFramework } from '../detect/framework.js';
 import { ensurePrivateDir } from '../private-files.js';
+import { printableMessage } from '../sanitize.js';
 import { parseSecrets, requestDeployApi } from './api.js';
 import { getOrkifyConfig } from './config.js';
 import { downloadArtifact } from './download.js';
@@ -119,8 +124,14 @@ export class DeployExecutor {
 
       // 3. Extract
       this.reportPhase('extracting');
-      mkdirSync(releaseDir, { recursive: true });
-      await this.extract(tarPath, releaseDir);
+      const isNewDir = mkdirSync(releaseDir, { recursive: true }) !== undefined;
+      try {
+        await this.extract(tarPath, releaseDir);
+      } catch (err) {
+        // The same artifact deployed again has the same folder, and can be running
+        if (isNewDir) rmSync(releaseDir, { recursive: true, force: true, maxRetries: 5 });
+        throw err;
+      }
       unlinkSync(tarPath);
 
       // 3b. Detect Next.js for version skew protection
@@ -280,8 +291,43 @@ export class DeployExecutor {
     }
   }
 
-  private extract(tarPath: string, destDir: string): void {
-    execFileSync('tar', ['xzf', tarPath, '-C', destDir], { stdio: 'pipe' });
+  /** Runs beside the daemon, which has to answer requests in the meantime. */
+  private extract(tarPath: string, destDir: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = spawn('tar', ['xzf', tarPath, '-C', destDir], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      const fail = (reason: string) => {
+        clearTimeout(timer);
+        reject(new Error(`Could not extract the artifact: ${reason}`));
+      };
+
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, DEPLOY_EXTRACT_TIMEOUT);
+
+      // tar can print a line for every file. The reason for a failure comes last.
+      let output = '';
+      child.stderr.on('data', (data: Buffer) => {
+        output = (output + data.toString()).slice(-1000);
+      });
+
+      child.on('error', (err) => fail(err.message));
+      // Not `close`: that also waits for a decompressor tar has started
+      child.on('exit', () => {
+        if (timedOut) fail(`not complete after ${DEPLOY_EXTRACT_TIMEOUT / 1000} s`);
+      });
+      child.on('close', (code, signal) => {
+        if (code !== 0) {
+          fail(printableMessage(output.trim()) || `tar ended with ${signal ?? `code ${code}`}`);
+          return;
+        }
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 
   /** Throws when the secrets are unknown: a release must not start without them. */

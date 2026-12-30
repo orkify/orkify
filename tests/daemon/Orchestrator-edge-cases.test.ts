@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UpPayload } from '../../src/types/index.js';
 import { Orchestrator } from '../../src/daemon/Orchestrator.js';
 import { StateStore } from '../../src/state/StateStore.js';
@@ -341,6 +341,37 @@ describe('Orchestrator edge cases', () => {
         expect((await read(stateFile)).processes[0].script).toBe(scriptPath);
       });
     }, 15000);
+
+    // A snapshot of an older version does not say how it was saved. When that is
+    // not clear from its content, the file is left as it is.
+    it.each([
+      ['cannot be read', 'processes: [\n  - name: {{{ not yaml\nmcp:\n  port: 8787\n'],
+      ['has no processes and does not say how it was saved', 'version: 1\nprocesses: []\n'],
+      [
+        'has the environment of some processes only',
+        'version: 1\nprocesses:\n' +
+          '  - { name: a, script: /a.js, cwd: /, workerCount: 1, env: {} }\n' +
+          '  - { name: b, script: /b.js, cwd: /, workerCount: 1, env: { EDITED: "by hand" } }\n',
+      ],
+    ])(
+      'leaves a snapshot alone that %s',
+      async (_label, content) => {
+        const stateFile = join(tempDir, 'snapshot.yml');
+        writeFileSync(stateFile, content);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+          await withApp(stateFile, async (orchestrator) => {
+            expect(await orchestrator.refreshSnapshot()).toBe(false);
+            expect(readFileSync(stateFile, 'utf-8')).toBe(content);
+            expect(warn.mock.calls.flat().join(' ')).toContain('orkify snap');
+          });
+        } finally {
+          vi.restoreAllMocks();
+        }
+      },
+      15000
+    );
 
     it('saves the environment again after a snap with it', async () => {
       const stateFile = join(tempDir, 'snapshot.yml');

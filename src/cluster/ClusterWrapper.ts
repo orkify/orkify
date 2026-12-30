@@ -20,6 +20,7 @@ import { CachePrimary } from '@orkify/cache/primary';
 import cluster, { type Worker } from 'node:cluster';
 import { type Server } from 'node:net';
 import { CACHE_FLUSH_TIMEOUT, METRICS_PROBE_IMPORT } from '../constants.js';
+import { checkHealth, localHosts } from '../health-check.js';
 import { stickyHost, stickyLocalHost, urlHost } from './sticky-host.js';
 import { createStickyServer, encodeFirstData, StickySessions } from './sticky.js';
 
@@ -559,20 +560,11 @@ async function replaceWorker(slotId: number): Promise<void> {
   }
 }
 
-async function checkHealth(port: number, path: string): Promise<void> {
+/** The addresses to ask for the health of a worker, see `localHosts` */
+function healthHosts(state: WorkerState, port: number): string[] {
   // With sticky sessions the port belongs to the balancer, which has one address
-  const host = STICKY && STICKY_PORT === port ? urlHost(stickyLocalHost(STICKY_HOST)) : 'localhost';
-  const url = `http://${host}:${port}${path}`;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
-      if (resp.status >= 200 && resp.status < 300) return;
-    } catch {
-      // Retry
-    }
-    if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
-  }
-  throw new Error(`Health check failed: ${url}`);
+  if (STICKY && STICKY_PORT === port) return [stickyLocalHost(STICKY_HOST)];
+  return localHosts(state.address?.port === port ? state.address.address : undefined);
 }
 
 function waitForReady(state: WorkerState, timeout: number): Promise<void> {
@@ -580,7 +572,7 @@ function waitForReady(state: WorkerState, timeout: number): Promise<void> {
     const doResolve = async () => {
       try {
         if (HEALTH_CHECK && HEALTH_PORT) {
-          await checkHealth(HEALTH_PORT, HEALTH_CHECK);
+          await checkHealth(healthHosts(state, HEALTH_PORT), HEALTH_PORT, HEALTH_CHECK);
         }
         resolve();
       } catch (err) {

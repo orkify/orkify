@@ -28,6 +28,7 @@ import type {
 } from '../types/index.js';
 import { AlertEvaluator } from '../alerts/AlertEvaluator.js';
 import { ConfigStore } from '../config/ConfigStore.js';
+import { deployCommandProblem } from '../config/schema.js';
 import {
   DAEMON_PID_FILE,
   IPCMessageType,
@@ -38,6 +39,7 @@ import {
   TELEMETRY_DEFAULT_API_HOST,
 } from '../constants.js';
 import { CronScheduler } from '../cron/CronScheduler.js';
+import { plainHttpWarning } from '../deploy/api.js';
 import { CommandPoller } from '../deploy/CommandPoller.js';
 import { getOrkifyConfig } from '../deploy/config.js';
 import { DeployExecutor } from '../deploy/DeployExecutor.js';
@@ -218,6 +220,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     poller.start();
 
     console.log(`Telemetry enabled → ${apiHost}`);
+    const warning = plainHttpWarning(apiHost);
+    if (warning) console.warn(warning);
   } else {
     console.log('Telemetry disabled (no ORKIFY_API_KEY)');
   }
@@ -446,6 +450,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         downloadUrl: p.downloadUrl,
         deployConfig: p.deployConfig as DeploySettings,
       };
+      const problem = deployCommandProblem(cmd);
+      if (problem) {
+        return createResponse(request.id, false, undefined, `Deploy refused: ${problem}`);
+      }
       const deployOptions: DeployOptions = {
         secrets: p.secrets,
         skipTelemetry: !telemetry,
@@ -532,6 +540,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     process.env.ORKIFY_API_HOST = payload.apiHost;
 
     console.log(`Telemetry configured at runtime → ${payload.apiHost}`);
+    const warning = plainHttpWarning(payload.apiHost);
+    if (warning) console.warn(warning);
     return createResponse(request.id, true, { configured: true });
   });
 

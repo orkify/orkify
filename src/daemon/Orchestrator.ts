@@ -320,12 +320,23 @@ export class Orchestrator extends EventEmitter {
    */
   async refreshSnapshot(): Promise<boolean> {
     if (!(await this.stateStore.exists())) return false;
-    const saved = await this.stateStore.loadFull();
-    const noEnv =
-      saved.noEnv ??
+    const saved = await this.stateStore.read();
+    let noEnv = saved?.noEnv;
+    if (saved && noEnv === undefined && saved.processes.length > 0) {
       // Snapshots of older versions do not say how they were saved
-      (saved.processes.length > 0 &&
-        saved.processes.every((config) => Object.keys(config.env ?? {}).length === 0));
+      const withEnv = saved.processes.filter((c) => Object.keys(c.env ?? {}).length > 0).length;
+      if (withEnv === 0) noEnv = true;
+      if (withEnv === saved.processes.length) noEnv = false;
+    }
+    if (!saved || noEnv === undefined) {
+      // Writing the environment could put secrets into a file that was meant to
+      // have none, leaving it out could lose them
+      console.warn(
+        '[deploy] The snapshot was not updated, because it is not clear whether it was saved ' +
+          'with environment variables. Run "orkify snap" or "orkify snap --no-env" once.'
+      );
+      return false;
+    }
     await this.snap({ noEnv, mcpOptions: saved.mcp });
     return true;
   }

@@ -6,7 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
 import { childEnv } from '../child-env.js';
-import { stickyHost, stickyLocalHost, urlHost } from '../cluster/sticky-host.js';
+import { stickyHost, stickyLocalHost } from '../cluster/sticky-host.js';
 import {
   CACHE_FLUSH_TIMEOUT,
   CLUSTER_STOP_MARGIN,
@@ -17,6 +17,7 @@ import {
   ProcessStatus,
   STABLE_UPTIME,
 } from '../constants.js';
+import { checkHealth, localHosts } from '../health-check.js';
 import { logFile } from '../log-files.js';
 import { getProcessStats } from './process-stats.js';
 import { RotatingWriter } from './RotatingWriter.js';
@@ -801,21 +802,13 @@ export class ManagedProcess extends EventEmitter {
     return workers.length >= this.config.workerCount && workers.every((w) => w.ready);
   }
 
-  private async checkHealth(port: number, path: string): Promise<void> {
+  private checkHealth(port: number, path: string): Promise<void> {
     // With sticky sessions the port belongs to the balancer, which has one address
     const balanced = this.config.sticky && this.config.execMode === ExecMode.CLUSTER;
-    const host = balanced ? urlHost(stickyLocalHost(this.config.host)) : 'localhost';
-    const url = `http://${host}:${port}${path}`;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
-        if (resp.status >= 200 && resp.status < 300) return;
-      } catch {
-        // Retry — app may still be booting
-      }
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
-    }
-    throw new Error(`Health check failed: ${url}`);
+    const hosts = balanced
+      ? [stickyLocalHost(this.config.host)]
+      : localHosts(port === this.detectedPort ? this.detectedAddress : undefined);
+    return checkHealth(hosts, port, path);
   }
 
   private handleLog(type: 'err' | 'out', workerId: number, data: Buffer): void {

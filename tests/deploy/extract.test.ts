@@ -49,7 +49,7 @@ describe('extracting a release', () => {
 
     const executor = new DeployExecutor(null as never, null as never, null as never, null as never);
     try {
-      (executor as unknown as { extract(tar: string, dir: string): void }).extract(
+      await (executor as unknown as { extract(tar: string, dir: string): Promise<void> }).extract(
         tarPath,
         releaseDir
       );

@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
+import { MCP_MAX_SESSIONS, MCP_MAX_SESSIONS_PER_KEY } from '../constants.js';
 import {
   isIpAllowed,
   loadMcpConfig,
@@ -148,6 +149,25 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
     sessionOwners.delete(sessionId);
   }
 
+  // Requests that may still become a session. They count towards the total limit.
+  let opening = 0;
+
+  const ownSessions = (token: string) =>
+    [...sessionOwners].filter(([, owner]) => owner === token).map(([sessionId]) => sessionId);
+
+  /** Close the least recently used sessions of a key until it can have one more. */
+  function makeRoom(token: string): void {
+    const sessions = ownSessions(token).sort(
+      (a, b) => (lastActivity.get(a) ?? 0) - (lastActivity.get(b) ?? 0)
+    );
+    const excess = Math.max(0, sessions.length - MCP_MAX_SESSIONS_PER_KEY + 1);
+    for (const sessionId of sessions.slice(0, excess)) {
+      const transport = transports.get(sessionId);
+      removeSession(sessionId);
+      transport?.close().catch(() => {});
+    }
+  }
+
   const stopConfigWatcher = startConfigWatcher();
 
   // Periodic sweep of idle sessions
@@ -181,9 +201,39 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
       }
     }
 
+    // A key at its own limit replaces one of its sessions, so the total stays the same
+    const token = req.auth?.token ?? '';
+    if (
+      transports.size + opening >= MCP_MAX_SESSIONS &&
+      ownSessions(token).length < MCP_MAX_SESSIONS_PER_KEY
+    ) {
+      const id: unknown = req.body?.id;
+      res.status(503).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Too many open sessions. Try again later.' },
+        id: typeof id === 'string' || typeof id === 'number' ? id : null,
+      });
+      return;
+    }
+
     // New session: create transport + server
+    opening++;
+    let isOpening = true;
+    const opened = () => {
+      if (isOpening) opening--;
+      isOpening = false;
+    };
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
+      // Only called for a valid `initialize`. Nothing here waits, so requests that
+      // arrive at the same time cannot exceed the limits.
+      onsessioninitialized: (sessionId) => {
+        opened();
+        makeRoom(token);
+        transports.set(sessionId, transport);
+        sessionOwners.set(sessionId, token);
+        touchSession(sessionId);
+      },
     });
 
     const server = createMcpServer({ authInfo: req.auth });
@@ -192,15 +242,13 @@ export async function startMcpHttpServer(options: HttpOptions): Promise<McpHttpS
       if (transport.sessionId) removeSession(transport.sessionId);
     };
 
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-
-    if (transport.sessionId) {
-      transports.set(transport.sessionId, transport);
-      if (req.auth?.token) {
-        sessionOwners.set(transport.sessionId, req.auth.token);
-      }
-      touchSession(transport.sessionId);
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } finally {
+      opened();
+      // The first request was not a valid `initialize`: nobody can use this one
+      if (!transport.sessionId) await transport.close();
     }
   });
 

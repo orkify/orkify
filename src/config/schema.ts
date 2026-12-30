@@ -66,6 +66,37 @@ export function validateLogsOptions(options: unknown): LogsOptions {
   return logsOptionsSchema.parse(options);
 }
 
+// Used in folder names, so no dots or slashes. The dashboard sends UUIDs, `deploy
+// local` and `restore` make up `local-<n>` and `restore-<n>`.
+const deployIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+
+/** What a deploy uses besides its `deployConfig`. Other fields are ignored. */
+const deployCommandSchema = z
+  .object({
+    deployId: deployIdSchema,
+    targetId: deployIdSchema,
+    artifactId: deployIdSchema,
+    version: z.number().int().positive(),
+    // Empty for a local tarball
+    sha256: z.union([z.literal(''), z.string().regex(/^[0-9a-f]{64}$/i)]),
+    sizeBytes: z.number().int().nonnegative(),
+    downloadUrl: z.union([z.literal(''), z.url({ protocol: /^https?$/ })]),
+  })
+  .refine((command) => command.sha256 !== '' || command.downloadUrl === '', { path: ['sha256'] });
+
+/** Why a deploy command cannot be used, or null. Names fields, never their values. */
+export function deployCommandProblem(command: unknown): null | string {
+  const result = deployCommandSchema.safeParse(command);
+  if (result.success) return null;
+  const fields = new Set(result.error.issues.map((issue) => String(issue.path[0] ?? '')));
+  return fields.has('') ? 'not an object' : `invalid ${[...fields].sort().join(', ')}`;
+}
+
+/** Whether a value can be sent back to the dashboard as an ID of a deploy. */
+export function isDeployId(value: unknown): value is string {
+  return deployIdSchema.safeParse(value).success;
+}
+
 export const mcpStateSchema = z.object({
   transport: z.enum(['simple-http', 'advanced-http']),
   port: z.number().int().positive(),

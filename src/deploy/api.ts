@@ -1,3 +1,6 @@
+import { cleanHostname, isLoopback } from '../mcp/request-source.js';
+import { printable } from '../sanitize.js';
+
 const RETRY_DELAYS = [1000, 3000];
 
 /** An answer that will not change by asking again. */
@@ -50,4 +53,15 @@ export function parseSecrets(body: unknown): Record<string, string> {
     throw new Error('the answer contains no secrets field');
   }
   return secrets as Record<string, string>;
+}
+
+/** A warning if the connection to the dashboard is not encrypted, else null. */
+export function plainHttpWarning(apiHost: string): null | string {
+  if (!URL.canParse(apiHost)) return null; // The requests will fail and say so
+  const url = new URL(apiHost);
+  if (url.protocol !== 'http:' || isLoopback(cleanHostname(url))) return null;
+  return (
+    `ORKIFY_API_HOST uses plain http: the connection to ${printable(url.host)} is not encrypted. ` +
+    'Others on the network could read the API key and secrets, or send deploys to this server. Use https.'
+  );
 }

@@ -34,11 +34,12 @@ function parseHost(value: string): null | string {
   return url ? cleanHostname(url) : null;
 }
 
-function cleanHostname(url: URL): string {
+/** Host name of a URL, without brackets or trailing dot. */
+export function cleanHostname(url: URL): string {
   return url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
 }
 
-function isLoopback(host: string): boolean {
+export function isLoopback(host: string): boolean {
   return LOOPBACK_HOSTS.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 

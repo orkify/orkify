@@ -322,6 +322,10 @@ export const METRICS_PROBE_IMPORT = `--import=data:text/javascript;base64,${Buff
 export const MCP_CONFIG_FILE = join(ORKIFY_HOME, 'mcp.yml');
 export const MCP_DEFAULT_PORT = 8787;
 export const MCP_TOKEN_PREFIX = 'orkify_mcp_';
+/** Open sessions of one key. The least recently used one is closed for a new one. */
+export const MCP_MAX_SESSIONS_PER_KEY = 20;
+/** Open sessions of all keys. They are kept in the memory of the daemon. */
+export const MCP_MAX_SESSIONS = 200;
 
 // Deploy
 export const ORKIFY_DEPLOYS_DIR = join(ORKIFY_HOME, 'deploys');
@@ -333,6 +337,8 @@ export const DEPLOY_MAX_ARTIFACT_BYTES = 5 * 1024 ** 3;
 /** How long a download may go without any data, and how long it may take in total. */
 export const DEPLOY_DOWNLOAD_STALL_TIMEOUT = 60_000;
 export const DEPLOY_DOWNLOAD_TIMEOUT = 60 * 60_000;
+/** How long `tar` may take to extract an artifact. */
+export const DEPLOY_EXTRACT_TIMEOUT = 10 * 60_000;
 export const ORKIFY_CONFIG_FILE = 'orkify.yml';
 
 // Telemetry

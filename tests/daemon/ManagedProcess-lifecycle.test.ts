@@ -1,6 +1,7 @@
 /** What a process keeps, and what it must give up, when it is restarted or stopped. */
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +10,12 @@ import { ExecMode } from '../../src/constants.js';
 import { ManagedProcess } from '../../src/daemon/ManagedProcess.js';
 import { freePort } from '../integration/isolated-home.js';
 import { appReady, eventually } from './wait-for.js';
+
+const hasIPv6 = await new Promise<boolean>((resolve) => {
+  const server = createServer();
+  server.once('error', () => resolve(false));
+  server.listen(0, '::1', () => server.close(() => resolve(true)));
+});
 
 describe('ManagedProcess lifecycle', () => {
   let tempDir: string;
@@ -261,6 +268,42 @@ describe('ManagedProcess lifecycle', () => {
       expect(await container.isHealthy()).toBe(false);
       await container.stop();
     });
+
+    // `localhost` stands for two addresses. Another user of the host can listen on
+    // the one the app does not use.
+    it.runIf(hasIPv6).each([
+      [true, 200, 500],
+      [false, 500, 200],
+    ])(
+      'is %s when the app answers %i and a server on the other loopback address %i',
+      async (healthy, status, otherStatus) => {
+        const port = await freePort();
+        let asked = 0;
+        const other = createServer((_req, res) => {
+          asked++;
+          res.statusCode = otherStatus;
+          res.end();
+        });
+        await new Promise<void>((resolve) => other.listen(port, '::1', resolve));
+        writeFileSync(
+          script,
+          `require('http').createServer((req, res) => {
+             res.statusCode = ${status};
+             res.end();
+           }).listen(${port}, '127.0.0.1');`
+        );
+        const container = new ManagedProcess(0, createConfig({ port, healthCheck: '/health' }));
+        try {
+          await container.start();
+          expect(await container.isHealthy()).toBe(healthy);
+          expect(asked).toBe(0);
+        } finally {
+          await container.stop();
+          await new Promise((resolve) => other.close(resolve));
+        }
+      },
+      20_000
+    );
 
     it('waits for all workers of a cluster', async () => {
       const { container, primary } = createCluster({ port: 1, healthCheck: '/health' });

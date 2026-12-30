@@ -259,7 +259,7 @@ orkify up server.js -w 4 --port 3000 --health-check /health
 The flow:
 
 1. Worker signals ready (listening event or `process.send('ready')`)
-2. orkify hits `http://localhost:{port}{healthCheck}` — retries up to 3 times with 1s delay
+2. orkify requests `{healthCheck}` on the address your app listens on (e.g. `http://127.0.0.1:{port}{healthCheck}`), not on `localhost` — retries up to 3 times with 1s delay. If the address is not known, it asks `127.0.0.1` and, only if nothing listens there, `::1`
 3. If 2xx response → worker is declared online (old worker can be stopped during reload)
 4. If all retries fail → worker is treated as failed
 
@@ -1131,15 +1131,17 @@ Your route should validate the header to ensure only the daemon can trigger it:
 
 ```ts
 export async function GET(request: NextRequest) {
+  const secret = process.env.ORKIFY_CRON_SECRET;
   const authHeader = request.headers.get('authorization');
-  if (authHeader !== `Bearer ${process.env.ORKIFY_CRON_SECRET}`) {
+  // Without the first check, "Bearer undefined" would pass when the variable is not set
+  if (!secret || authHeader !== `Bearer ${secret}`) {
     return new Response('Unauthorized', { status: 401 });
   }
   // ... handle cron job
 }
 ```
 
-The secret is regenerated on every process spawn — no config needed. You can also check `process.env.ORKIFY_CRON_SECRET` to detect whether orkify cron is active (e.g. to skip internal timers).
+The variable is only set for a process that has cron jobs, so always check that it is there before comparing. The secret is created once per process and kept across restarts and reloads; a process that is deleted and started again gets a new one. No config needed. You can also check `process.env.ORKIFY_CRON_SECRET` to detect whether orkify cron is active (e.g. to skip internal timers).
 
 ### Persistence and Recovery
 

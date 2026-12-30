@@ -46,8 +46,13 @@ export class StateStore {
   }
 
   async loadFull(): Promise<SavedState> {
+    return (await this.read()) ?? { processes: [] };
+  }
+
+  /** The snapshot, or null when there is none or it cannot be read. */
+  async read(): Promise<null | SavedState> {
     if (!existsSync(this.filePath)) {
-      return { processes: [] };
+      return null;
     }
 
     try {
@@ -73,7 +78,7 @@ export class StateStore {
       return { ...state, processes, mcp };
     } catch (err) {
       console.error('Failed to load snapshot:', err);
-      return { processes: [] };
+      return null;
     }
   }
 
