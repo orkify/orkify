@@ -22,6 +22,7 @@ import {
   type Release,
   swapSymlink,
 } from '../../deploy/release.js';
+import { REMOTE_DEPLOYS_OFF, remoteDeploysOff } from '../../deploy/remote-deploys.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
 import { printable, printableMessage } from '../../sanitize.js';
 
@@ -47,6 +48,12 @@ async function hasRunningProcesses(): Promise<boolean> {
   return ((response.data as ProcessInfo[] | undefined) ?? []).length > 0;
 }
 
+/** The daemon left out secrets that it does not pass on. */
+function printWarning(data: unknown): void {
+  const { warning } = (data ?? {}) as { warning?: string };
+  if (warning) console.error(chalk.yellow(`⚠ ${printable(warning)}`));
+}
+
 /** Start a release that is on disk. Nothing is downloaded. */
 async function startRelease(release: Release, secrets: Record<string, string>): Promise<void> {
   const response = await daemonClient.request(
@@ -65,6 +72,7 @@ async function startRelease(release: Release, secrets: Record<string, string>): 
   if (!response.success) throw new Error(response.error);
 
   const data = response.data as ReconcileResult;
+  printWarning(data);
   for (const name of data.failed) {
     console.error(
       chalk.red(`✗ ${printable(name)} failed to reload, still running the previous version`)
@@ -84,6 +92,7 @@ async function installRelease(payload: DeployRestorePayload): Promise<void> {
     IPC_DEPLOY_TIMEOUT
   );
   if (!response.success) throw new Error(response.error);
+  printWarning(response.data);
   console.log(chalk.green(`✓ Deployed version ${printable(payload.version)} from remote`));
 }
 
@@ -109,6 +118,10 @@ async function restoreLastDeploy(
 
 /** A host with neither a release nor a snapshot, e.g. a replaced server. */
 async function restoreEmptyHost(apiKey: string): Promise<boolean> {
+  if (remoteDeploysOff()) {
+    console.log(chalk.yellow(`⚠ The dashboard was not asked for a deploy: ${REMOTE_DEPLOYS_OFF}`));
+    return false;
+  }
   let payload: DeployRestorePayload;
   try {
     payload = await fetchRestoreData(apiKey, 'none');

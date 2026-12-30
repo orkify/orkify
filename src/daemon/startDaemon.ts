@@ -44,6 +44,13 @@ import { CommandPoller } from '../deploy/CommandPoller.js';
 import { getOrkifyConfig } from '../deploy/config.js';
 import { DeployExecutor } from '../deploy/DeployExecutor.js';
 import { releaseEnv } from '../deploy/release.js';
+import {
+  applyRemoteDeploys,
+  REMOTE_DEPLOYS_OFF,
+  remoteDeploysOff,
+  turnRemoteDeploysOff,
+} from '../deploy/remote-deploys.js';
+import { withoutBlockedEnv } from '../deploy/secret-env.js';
 import { type ClientConnection, DaemonServer } from '../ipc/DaemonServer.js';
 import { createResponse } from '../ipc/protocol.js';
 import { maxShutdownTime } from '../ipc/shutdown-time.js';
@@ -200,6 +207,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   // Acquire exclusive PID lock — throws if another daemon is running
   let pidLockFd: null | number = acquirePidLock();
+
+  // Before anything that listens to the dashboard
+  applyRemoteDeploys();
 
   const orchestrator = new Orchestrator();
   const cronScheduler = new CronScheduler(orchestrator);
@@ -435,6 +445,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   server.registerHandler(IPCMessageType.DEPLOY_RESTORE, async (request, client) => {
     const p = request.payload as DeployRestorePayload;
+    const { secrets, warning } = withoutBlockedEnv(p.secrets);
 
     if (p.downloadUrl) {
       // New version available — run full deploy
@@ -450,12 +461,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         downloadUrl: p.downloadUrl,
         deployConfig: p.deployConfig as DeploySettings,
       };
-      const problem = deployCommandProblem(cmd);
+      const problem = remoteDeploysOff() ? REMOTE_DEPLOYS_OFF : deployCommandProblem(cmd);
       if (problem) {
         return createResponse(request.id, false, undefined, `Deploy refused: ${problem}`);
       }
       const deployOptions: DeployOptions = {
-        secrets: p.secrets,
+        secrets,
         skipTelemetry: !telemetry,
       };
       const config = {
@@ -490,7 +501,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         return createResponse(request.id, false, undefined, result.error);
       }
       await restoreMcp(await orchestrator.getSavedMcp());
-      return createResponse(request.id, true, { deployed: true, version: p.version });
+      return createResponse(request.id, true, { deployed: true, version: p.version, warning });
     } else {
       // Current is latest — reconcile from local with secrets
       const currentLink = join(ORKIFY_DEPLOYS_DIR, 'current');
@@ -503,15 +514,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         script: join(currentLink, c.script),
         cwd: currentLink,
       }));
-      const result = await orchestrator.reconcile(configs, releaseEnv(currentLink, p.secrets));
+      const result = await orchestrator.reconcile(configs, releaseEnv(currentLink, secrets));
       await restoreMcp(await orchestrator.getSavedMcp());
 
-      return createResponse(request.id, true, result);
+      return createResponse(request.id, true, { ...result, warning });
     }
   });
 
   server.registerHandler(IPCMessageType.CONFIGURE_TELEMETRY, async (request) => {
     const payload = request.payload as TelemetryConfigPayload;
+
+    // Also for a daemon that is running already, and without an API key: turning
+    // deploys off, or allowing fewer secrets, must not be lost
+    if (payload.remoteDeploys && remoteDeploysOff(payload.remoteDeploys)) {
+      turnRemoteDeploysOff(payload.remoteDeploys);
+    }
+    if (payload.allowSecretEnv !== undefined) {
+      process.env.ORKIFY_ALLOW_SECRET_ENV = payload.allowSecretEnv;
+    }
 
     if (telemetry) {
       // Already configured — nothing to do
@@ -585,10 +605,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
     // Return telemetry env vars + process configs + MCP state so daemon-reload can restore
     const env: Record<string, string> = {};
-    if (process.env.ORKIFY_API_KEY) env.ORKIFY_API_KEY = process.env.ORKIFY_API_KEY;
-    if (process.env.ORKIFY_API_HOST) env.ORKIFY_API_HOST = process.env.ORKIFY_API_HOST;
-    if (process.env.ORKIFY_SOURCE_CONTEXT) {
-      env.ORKIFY_SOURCE_CONTEXT = process.env.ORKIFY_SOURCE_CONTEXT;
+    for (const name of [
+      'ORKIFY_API_KEY',
+      'ORKIFY_API_HOST',
+      'ORKIFY_SOURCE_CONTEXT',
+      'ORKIFY_REMOTE_DEPLOYS',
+      'ORKIFY_ALLOW_SECRET_ENV',
+    ]) {
+      const value = process.env[name];
+      if (value) env[name] = value;
     }
     const processes = orchestrator.getRunningConfigs();
 

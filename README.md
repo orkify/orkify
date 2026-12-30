@@ -707,7 +707,7 @@ sudo chmod 600 /etc/orkify/env
 
 The service template looks for `/etc/orkify/env` and loads it if present. Variables defined there are available to all orkify-managed processes. The file is read by systemd as root before dropping privileges, so `chmod 600` keeps your secrets safe while still injecting them into the process environment.
 
-`ORKIFY_API_KEY` and `ORKIFY_API_HOST` are the exception: only the orkify daemon uses them. Managed processes and deploy commands do not see them.
+`ORKIFY_API_KEY`, `ORKIFY_API_HOST` and the [deploy settings](#securing-deploys-on-the-server) are the exception: only the orkify daemon uses them. Managed processes and deploy commands do not see them. Install and build commands get other variables only [if you list them](#secrets-during-install-and-build).
 
 ### File Permissions
 
@@ -952,10 +952,50 @@ The `deploy` section configures build/install steps. The `processes` section def
 | `install`          | Install command (auto-detected: npm, yarn, pnpm, bun)                                                        |
 | `build`            | Build command (optional, runs after install)                                                                 |
 | `buildEnv`         | Build-time-only env vars (e.g. `NEXT_PUBLIC_*`). Not passed to runtime processes                             |
+| `installSecrets`   | Names of the secrets the install command gets ([details](#secrets-during-install-and-build))                 |
+| `buildSecrets`     | Names of the secrets the build command gets                                                                  |
 | `include`          | Credential-like files to ship anyway, as `.gitignore` patterns ([details](#files-that-are-left-out))         |
 | `crashWindow`      | Seconds to monitor for crashes after deploy (default: 30)                                                    |
 | `sourcemaps`       | `false` excludes `.map` files from the artifact                                                              |
 | `publicSourceMaps` | Next.js: `true` keeps browser source maps public in `.next/static` (default: moved to `.orkify/sourcemaps/`) |
+
+### Secrets During Install and Build
+
+Your app gets all project secrets when it runs. The install and build commands do not: they run code of every dependency, so they only get the ones you list.
+
+```yaml
+deploy:
+  install: npm ci
+  build: npm run build
+  installSecrets:
+    - NPM_TOKEN
+  buildSecrets:
+    - DATABASE_URL
+```
+
+- The same goes for variables of the server (e.g. from `/etc/orkify/env`) and for `--env-file` of `orkify deploy local`. What tools need to work is always passed: `PATH`, `HOME`, proxy and locale settings, `npm_config_*` and the like, but no registry tokens: list those in `installSecrets`, as well as `SSH_AUTH_SOCK` if you install from private Git repositories with an SSH agent. The address of a proxy or registry is passed as it is, including a password in it.
+- Values that frameworks put into browser files anyway need no listing: `NEXT_PUBLIC_*`, `NUXT_PUBLIC_*`, `EXPO_PUBLIC_*`, `PUBLIC_*`, `VITE_*`, `REACT_APP_*`, `VUE_APP_*` and `GATSBY_*`.
+- The build log names the project secrets that were left out. For server variables it only says how many, and `~/.orkify/daemon.log` names them. `NODE_ENV` is left out without a note, because npm would skip devDependencies.
+- Check that note after your first deploy: a build can succeed without a value and still be wrong, e.g. when a page is rendered without its URL.
+- For Next.js, `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` and `NEXT_DEPLOYMENT_ID` are passed to the build, which needs them.
+- If a build only checks that a variable exists, put a placeholder into `buildEnv` instead of listing the real secret.
+
+This keeps secrets away from scripts that read their environment. It is not a sandbox: the commands run as the same user as your apps and orkify, so a script that looks for them can still find secrets, for example in `~/.orkify/snapshot.yml`.
+
+### Securing Deploys on the Server
+
+Two settings limit what the dashboard can do on a server. Set them where the daemon gets its environment, e.g. in `/etc/orkify/env`, and restart the service (`systemctl restart`). The dashboard cannot change them.
+
+| Variable                  | Description                                                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `ORKIFY_REMOTE_DEPLOYS`   | `off` refuses every deploy from the dashboard. Metrics, logs, alerts and `orkify deploy local` keep working |
+| `ORKIFY_ALLOW_SECRET_ENV` | Names of blocked project secrets to allow, separated by commas, e.g. `NODE_OPTIONS`                         |
+
+Remote deploys stay off, also for a daemon that is started later without the setting, until you set `ORKIFY_REMOTE_DEPLOYS=on` and restart the service (without a service: run `orkify kill`, then start again with `on`). Removing the variable or `orkify daemon-reload` is not enough. A remote deploy that is running when you turn them off stops, unless it already went live. Any value other than `on`, `1`, `true` or `yes` counts as `off`.
+
+With `ORKIFY_REMOTE_DEPLOYS=off`, `orkify restore` still starts a release that is on disk, with the project secrets from the dashboard, but never downloads one. It does not cover an MCP server started with `--advanced-http`, whose keys are managed in the dashboard: a key with access to `up` can start scripts.
+
+**Blocked secrets.** Some environment variables decide which code a program runs or whom it trusts, such as `NODE_OPTIONS`, `NODE_PATH`, `LD_PRELOAD`, `BASH_ENV`, `PATH`, `GIT_SSH_COMMAND`, `npm_config_*`, `AWS_CONFIG_FILE` and `NODE_TLS_REJECT_UNAUTHORIZED`. As project secrets they are blocked: a deploy fails before anything changes and names them, and `orkify restore` starts the app without them and prints a warning. The same happens to names and values that no environment can hold. The list covers the known names; it cannot cover every program and library. You can still set them on the server or in `orkify.yml`. For more memory, for example, use `nodeArgs: ['--max-old-space-size=4096']`.
 
 ### Deploy Lifecycle
 

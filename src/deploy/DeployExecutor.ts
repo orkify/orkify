@@ -20,7 +20,6 @@ import type {
   DeployStatus,
   TelemetryConfig,
 } from '../types/index.js';
-import { childEnv } from '../child-env.js';
 import {
   DEPLOY_CRASH_WINDOW_DEFAULT,
   DEPLOY_EXTRACT_TIMEOUT,
@@ -29,8 +28,9 @@ import {
 import { isCrash, type WorkerExit } from '../daemon/worker-exit.js';
 import { detectFramework } from '../detect/framework.js';
 import { ensurePrivateDir } from '../private-files.js';
-import { printableMessage } from '../sanitize.js';
+import { printable, printableMessage } from '../sanitize.js';
 import { parseSecrets, requestDeployApi } from './api.js';
+import { type CommandEnv, commandEnv } from './command-env.js';
 import { getOrkifyConfig } from './config.js';
 import { downloadArtifact } from './download.js';
 import {
@@ -41,6 +41,8 @@ import {
   swapSymlink,
   writeDeployMeta,
 } from './release.js';
+import { REMOTE_DEPLOYS_OFF, remoteDeploysOff } from './remote-deploys.js';
+import { refuseBlockedEnv } from './secret-env.js';
 import { stashNextSourceMaps } from './sourcemaps.js';
 
 /**
@@ -150,22 +152,24 @@ export class DeployExecutor {
       };
       writeDeployMeta(releaseDir, meta);
 
-      // 4. Install + 5. Build
-      const buildEnv = { ...childEnv(secrets), ...deployConfig.buildEnv };
-
-      // Pass NEXT_DEPLOYMENT_ID to build (unless user already set it)
-      if (this.nextDeploymentId && !buildEnv.NEXT_DEPLOYMENT_ID) {
-        buildEnv.NEXT_DEPLOYMENT_ID = this.nextDeploymentId;
-      }
+      // 4. Install + 5. Build. Which secrets they get is read before either runs, because
+      // the code of a dependency could change orkify.yml. It comes from the release, not
+      // from the command: the dashboard cannot ask for more.
+      const { installSecrets, buildSecrets } = getOrkifyConfig(releaseDir)?.deploy ?? {};
+      const settings = { ...deployConfig, installSecrets, buildSecrets };
+      const installEnv = this.stepEnv('install', settings, secrets);
+      const buildEnv = this.stepEnv('build', settings, secrets);
 
       if (!this.options.skipInstall) {
+        this.checkStillAllowed();
         this.reportPhase('installing');
-        await this.runCommand(deployConfig.install, releaseDir, buildEnv);
+        await this.runStep('install', deployConfig.install, releaseDir, installEnv);
       }
 
       if (!this.options.skipBuild && deployConfig.build) {
+        this.checkStillAllowed();
         this.reportPhase('building');
-        await this.runCommand(deployConfig.build, releaseDir, buildEnv);
+        await this.runStep('build', deployConfig.build, releaseDir, buildEnv);
       }
 
       // 5b. Take Next.js browser source maps off the public /_next/static path
@@ -179,6 +183,7 @@ export class DeployExecutor {
       }
 
       // 6. Swap symlink
+      this.checkStillAllowed();
       this.reportPhase('reloading');
       swapSymlink(currentLink, releaseDir);
 
@@ -233,6 +238,13 @@ export class DeployExecutor {
       const message = (err as Error).message;
       this.reportPhase('failed', message);
       return { success: false, error: message };
+    }
+  }
+
+  /** Remote deploys can be turned off while one runs. After the swap, it is completed. */
+  private checkStillAllowed(): void {
+    if (!this.options.localTarball && remoteDeploysOff()) {
+      throw new Error(`Deploy stopped: ${REMOTE_DEPLOYS_OFF}`);
     }
   }
 
@@ -332,32 +344,99 @@ export class DeployExecutor {
 
   /** Throws when the secrets are unknown: a release must not start without them. */
   private async fetchSecrets(token: string): Promise<Record<string, string>> {
+    let secrets: Record<string, string>;
     try {
       const body = await requestDeployApi(`${this.config.apiHost}/api/v1/deploy/secrets`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token }),
       });
-      return parseSecrets(body);
+      secrets = parseSecrets(body);
     } catch (err) {
       throw new Error(`Could not fetch the project secrets: ${(err as Error).message}`, {
         cause: err,
       });
     }
+    refuseBlockedEnv(secrets);
+    return secrets;
   }
 
-  private async runCommand(cmd: string, cwd: string, env: Record<string, string>): Promise<void> {
-    // Strip NODE_ENV during install/build so devDependencies (TypeScript,
-    // bundlers, etc.) are installed. Runtime processes get NODE_ENV from
-    // secrets/env as configured — this only affects the build phase.
-    const { NODE_ENV: _stripped, ...parentEnv } = childEnv(process.env);
+  private stepEnv(
+    step: 'build' | 'install',
+    settings: DeploySettings,
+    secrets: Record<string, string>
+  ): CommandEnv {
+    const result = commandEnv(step, settings, secrets, process.env);
+    if (this.nextDeploymentId === undefined) return result;
 
+    // Next.js puts both into the build and needs the same values at runtime. For the ID,
+    // that is what releaseEnv() uses: a secret or the generated one, not the server's.
+    const { env } = result;
+    if (!settings.buildEnv?.NEXT_DEPLOYMENT_ID) {
+      env.NEXT_DEPLOYMENT_ID = secrets.NEXT_DEPLOYMENT_ID || this.nextDeploymentId;
+    }
+    const actionsKey = 'NEXT_SERVER_ACTIONS_ENCRYPTION_KEY';
+    const value = secrets[actionsKey] || process.env[actionsKey];
+    if (step === 'build' && value) env[actionsKey] ||= value;
+    const isLeft = (name: string) => !Object.hasOwn(env, name);
+    return {
+      ...result,
+      withheldSecrets: result.withheldSecrets.filter(isLeft),
+      withheldServer: result.withheldServer.filter(isLeft),
+    };
+  }
+
+  /** Run the install or build command with the secrets that orkify.yml lists for it. */
+  private async runStep(
+    step: 'build' | 'install',
+    cmd: string,
+    releaseDir: string,
+    { env, missing, withheldSecrets, withheldServer }: CommandEnv
+  ): Promise<void> {
+    const list = `deploy.${step}Secrets in orkify.yml`;
+    const names = (all: string[]) => all.map(printable).join(', ');
+    const hints: string[] = [];
+    if (missing.length > 0) hints.push(`Listed in ${list}, but not set: ${names(missing)}`);
+    if (withheldSecrets.length > 0) {
+      hints.push(
+        `Not passed to ${step}: ${names(withheldSecrets)}. If it needs one, add it to ${list}`
+      );
+    }
+    if (withheldServer.length > 0) {
+      // Without the names, because this goes to the dashboard
+      const count = withheldServer.length;
+      hints.push(
+        `${count} variable${count === 1 ? '' : 's'} of the server not passed to ${step}, ` +
+          `named in ~/.orkify/daemon.log`
+      );
+      console.log(`[deploy] Server variables not passed to ${step}: ${names(withheldServer)}`);
+    }
+    await this.runCommand(cmd, releaseDir, env, hints);
+    // Last, because the dashboard gets the end of the log. A build can work without a
+    // value and still be wrong, e.g. a page that was rendered without its URL.
+    for (const hint of hints) this.note(hint);
+  }
+
+  /** A line of our own in the output of the install and build commands. */
+  private note(line: string): void {
+    const text = `[orkify] ${line}`;
+    this.buildLogLines.push(text);
+    this.buildLog = this.buildLogLines.join('\n');
+    this.onOutput?.(text);
+  }
+
+  private async runCommand(
+    cmd: string,
+    cwd: string,
+    env: Record<string, string>,
+    hints: string[]
+  ): Promise<void> {
     // A shell by design: install and build are command lines from orkify.yml
     return new Promise((resolve, reject) => {
       const isWin = process.platform === 'win32';
       const child = spawn(isWin ? 'cmd.exe' : 'sh', isWin ? ['/c', cmd] : ['-c', cmd], {
         cwd,
-        env: { ...parentEnv, ...env },
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
@@ -380,7 +459,10 @@ export class DeployExecutor {
 
       child.on('exit', (code) => {
         if (code === 0) resolve();
-        else reject(new Error(`Command "${cmd}" exited with code ${code}\n${this.buildLog}`));
+        else {
+          const problem = `Command "${cmd}" exited with code ${code}`;
+          reject(new Error([problem, ...hints, this.buildLog].join('\n')));
+        }
       });
 
       child.on('error', reject);

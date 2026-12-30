@@ -7,6 +7,8 @@ describe('childEnv', () => {
       ORKIFY_API_KEY: 'orkify_x',
       ORKIFY_API_HOST: 'http://127.0.0.1',
       ORKIFY_CRASH_RECOVERY: '{}',
+      ORKIFY_REMOTE_DEPLOYS: 'off',
+      ORKIFY_ALLOW_SECRET_ENV: 'NODE_OPTIONS',
       ORKIFY_AGENT_NAME: 'agent',
       DB_URL: 'postgres://',
     };

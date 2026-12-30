@@ -349,6 +349,10 @@ export interface DeploySettings {
   install: string;
   build?: string;
   buildEnv?: Record<string, string>;
+  /** Names of secrets the install command gets. By default it gets none. */
+  installSecrets?: string[];
+  /** Names of secrets the build command gets. By default it gets none. */
+  buildSecrets?: string[];
   crashWindow?: number;
   /** `false` excludes .map files from the uploaded artifact. */
   sourcemaps?: boolean;
@@ -436,6 +440,10 @@ export interface TelemetryConfig {
 export interface TelemetryConfigPayload extends TelemetryConfig {
   /** ORKIFY_SOURCE_CONTEXT of the caller, if set. */
   sourceContext?: string;
+  /** ORKIFY_REMOTE_DEPLOYS of the caller, if set. */
+  remoteDeploys?: string;
+  /** ORKIFY_ALLOW_SECRET_ENV of the caller, if set. */
+  allowSecretEnv?: string;
 }
 
 // Alert types

@@ -5,6 +5,7 @@ import type { DeployCommand, TelemetryConfig } from '../types/index.js';
 import { getAgentName } from '../agent-name.js';
 import { deployCommandProblem, isDeployId } from '../config/schema.js';
 import { DeployExecutor } from './DeployExecutor.js';
+import { REMOTE_DEPLOYS_OFF, remoteDeploysOff } from './remote-deploys.js';
 
 export class CommandPoller {
   private config: TelemetryConfig;
@@ -48,7 +49,7 @@ export class CommandPoller {
 
       for (const cmd of body.commands) {
         if (cmd?.type === 'deploy') {
-          const problem = deployCommandProblem(cmd);
+          const problem = remoteDeploysOff() ? REMOTE_DEPLOYS_OFF : deployCommandProblem(cmd);
           if (problem) {
             this.refuse(cmd, problem);
             continue;

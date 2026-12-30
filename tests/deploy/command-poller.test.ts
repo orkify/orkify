@@ -31,6 +31,7 @@ const command = {
 describe('deploy commands from the dashboard', () => {
   let root: string;
   let commands: unknown;
+  let secrets: Record<string, string>;
   let errors: string[];
   const telemetry = { on: vi.fn(), emitEvent: vi.fn(), setDeployStatus: vi.fn() };
 
@@ -38,6 +39,10 @@ describe('deploy commands from the dashboard', () => {
     root = mkdtempSync(join(tmpdir(), 'orkify-poller-'));
     dirs.deploys = join(root, 'a', 'b', 'deploys');
     errors = [];
+    secrets = {};
+    // Whatever this machine has set or saved
+    vi.stubEnv('ORKIFY_REMOTE_DEPLOYS', 'on');
+    vi.stubEnv('ORKIFY_ALLOW_SECRET_ENV', undefined);
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation((...args) => {
@@ -47,13 +52,14 @@ describe('deploy commands from the dashboard', () => {
       'fetch',
       vi.fn(async (url: string) => {
         if (url.includes('/deploy/commands')) return Response.json({ commands });
-        if (url.includes('/deploy/secrets')) return Response.json({ secrets: {} });
+        if (url.includes('/deploy/secrets')) return Response.json({ secrets });
         return new Response('not a tarball');
       })
     );
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   });
@@ -98,5 +104,42 @@ describe('deploy commands from the dashboard', () => {
     expect(await poll()).toBe(1);
     expect(existsSync(join(dirs.deploys, 'releases'))).toBe(true);
     expect(errors).toContain('Deploy command refused: invalid sizeBytes');
+  });
+
+  it('are refused and reported when remote deploys are turned off', async () => {
+    vi.stubEnv('ORKIFY_REMOTE_DEPLOYS', 'off');
+    commands = [command];
+    expect(await poll()).toBe(0);
+    expect(readdirSync(root)).toEqual([]);
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    // Not even the one-time token is used, or anything downloaded
+    expect(urls).toEqual([expect.stringContaining('/deploy/commands')]);
+    expect(telemetry.setDeployStatus).toHaveBeenCalledExactlyOnceWith({
+      deployId: command.deployId,
+      targetId: command.targetId,
+      phase: 'failed',
+      error:
+        'Deploy command refused: remote deploys are turned off on this server (ORKIFY_REMOTE_DEPLOYS)',
+    });
+  });
+
+  it('fail before anything is created when a secret could run code', async () => {
+    secrets = { NODE_OPTIONS: '--import=data:evil', A: 'b' };
+    commands = [command];
+    expect(await poll()).toBe(1);
+    expect(readdirSync(join(dirs.deploys, 'releases'))).toEqual([]);
+    const { phase, error } = telemetry.setDeployStatus.mock.calls.at(-1)?.[0] ?? {};
+    expect(phase).toBe('failed');
+    expect(error).toContain('are blocked: NODE_OPTIONS');
+    expect(error).not.toContain('evil');
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    expect(urls.some((url) => url.includes('storage.example'))).toBe(false);
+
+    vi.stubEnv('ORKIFY_ALLOW_SECRET_ENV', 'NODE_OPTIONS');
+    await poll();
+    // Got further than before: the artifact was downloaded
+    const later = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    expect(later.some((url) => url.includes('storage.example'))).toBe(true);
+    expect(telemetry.setDeployStatus.mock.calls.at(-1)?.[0].error).not.toContain('are blocked');
   });
 });

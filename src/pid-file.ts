@@ -37,3 +37,13 @@ export async function waitForPidDead(pid: number, maxWait: number): Promise<void
     await new Promise((r) => setTimeout(r, 20));
   }
 }
+
+/** Whether a process exists. We may not be allowed to signal it, if it belongs to somebody else. */
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}

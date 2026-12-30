@@ -1,5 +1,13 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +24,8 @@ import {
   SOCKET_PATH,
   TELEMETRY_DEFAULT_API_HOST,
 } from '../constants.js';
-import { createPidFile } from '../pid-file.js';
+import { remoteDeploysOff, turnRemoteDeploysOff } from '../deploy/remote-deploys.js';
+import { createPidFile, isAlive } from '../pid-file.js';
 import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
 import {
   createMessageParser,
@@ -52,10 +61,7 @@ export class DaemonClient {
     }
 
     // Check if daemon is running
-    const daemonAlreadyRunning = this.isDaemonRunning();
-    if (!daemonAlreadyRunning) {
-      await this.startDaemon();
-    }
+    if (!this.isDaemonRunning()) await this.startDaemon();
 
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -102,10 +108,15 @@ export class DaemonClient {
       });
     });
 
-    // If we connected to an already-running daemon and the CLI has
-    // ORKIFY_API_KEY, push the telemetry config so the daemon can
-    // enable telemetry even if it started without it.
-    if (daemonAlreadyRunning && process.env.ORKIFY_API_KEY) {
+    // Push our settings, so that a daemon can enable telemetry even if it started
+    // without. Also to one that was just started: it can be that of another command.
+    // Those for deploys count without a key as well, as a later command can bring one.
+    const { ORKIFY_API_KEY, ORKIFY_REMOTE_DEPLOYS, ORKIFY_ALLOW_SECRET_ENV } = process.env;
+    if (ORKIFY_REMOTE_DEPLOYS && remoteDeploysOff(ORKIFY_REMOTE_DEPLOYS)) {
+      // The daemon saves it as well, but not an older one, and nobody would see it fail
+      turnRemoteDeploysOff(ORKIFY_REMOTE_DEPLOYS);
+    }
+    if (ORKIFY_API_KEY || ORKIFY_REMOTE_DEPLOYS || ORKIFY_ALLOW_SECRET_ENV !== undefined) {
       this.configureTelemetry();
     }
   }
@@ -113,9 +124,11 @@ export class DaemonClient {
   private configureTelemetry(): void {
     if (!this.socket) return;
     const req = createRequest(IPCMessageType.CONFIGURE_TELEMETRY, {
-      apiKey: process.env.ORKIFY_API_KEY as string,
+      apiKey: process.env.ORKIFY_API_KEY ?? '',
       apiHost: process.env.ORKIFY_API_HOST || TELEMETRY_DEFAULT_API_HOST,
       sourceContext: process.env.ORKIFY_SOURCE_CONTEXT,
+      remoteDeploys: process.env.ORKIFY_REMOTE_DEPLOYS,
+      allowSecretEnv: process.env.ORKIFY_ALLOW_SECRET_ENV,
     });
     // Fire-and-forget — don't block the caller waiting for a response
     this.socket.write(serialize(req));
@@ -126,17 +139,11 @@ export class DaemonClient {
       return false;
     }
 
-    if (existsSync(DAEMON_PID_FILE)) {
-      try {
-        const pid = parseInt(readFileSync(DAEMON_PID_FILE, 'utf-8').trim(), 10);
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
+    try {
+      return isAlive(parseInt(readFileSync(DAEMON_PID_FILE, 'utf-8').trim(), 10));
+    } catch {
+      return false; // No PID file
     }
-
-    return false;
   }
 
   /**
@@ -152,18 +159,20 @@ export class DaemonClient {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; // e.g. ENOSPC — surface it
       // Lock file exists — check if holder is still alive
       try {
+        // An old one was left behind, and its PID can belong to another process by now
+        const age = Date.now() - statSync(DAEMON_LOCK_FILE).mtimeMs;
         const holderPid = parseInt(readFileSync(DAEMON_LOCK_FILE, 'utf-8').trim(), 10);
-        process.kill(holderPid, 0); // throws if dead
-        return false; // holder is alive
+        if (isAlive(holderPid) && age < 2 * DAEMON_STARTUP_TIMEOUT) return false;
       } catch {
-        // Holder is dead — take over stale lock
-        try {
-          unlinkSync(DAEMON_LOCK_FILE);
-          closeSync(createPidFile(DAEMON_LOCK_FILE));
-          return true;
-        } catch {
-          return false; // race with another takeover
-        }
+        // Released meanwhile, or not readable
+      }
+      // Holder is dead — take over stale lock
+      try {
+        unlinkSync(DAEMON_LOCK_FILE);
+        closeSync(createPidFile(DAEMON_LOCK_FILE));
+        return true;
+      } catch {
+        return false; // race with another takeover
       }
     }
   }
@@ -183,7 +192,7 @@ export class DaemonClient {
       // Another process is spawning the daemon — wait for socket instead
       const startTime = Date.now();
       while (Date.now() - startTime < DAEMON_STARTUP_TIMEOUT) {
-        if (existsSync(SOCKET_PATH)) {
+        if (this.isDaemonRunning()) {
           await new Promise((resolve) => setTimeout(resolve, 100));
           return;
         }
@@ -193,6 +202,12 @@ export class DaemonClient {
     }
 
     try {
+      // Started by another process since we looked
+      if (this.isDaemonRunning()) return;
+      // A daemon that was killed leaves its socket behind. The wait below would take it
+      // for the new one. On Windows it is a pipe, which goes away with the daemon.
+      if (process.platform !== 'win32') rmSync(SOCKET_PATH, { force: true });
+
       const daemonScript = join(__dirname, '..', 'daemon', 'index.js');
       const logFd = openSync(DAEMON_LOG_FILE, 'a', PRIVATE_FILE_MODE);
 
