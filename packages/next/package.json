@@ -1,6 +1,6 @@
 {
   "name": "@orkify/next",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Next.js integration for orkify — cache handlers and browser error tracking",
   "keywords": [
     "nextjs",
@@ -60,7 +60,7 @@
     "build": "tsc"
   },
   "dependencies": {
-    "@orkify/cache": "^1.2.3"
+    "@orkify/cache": "^1.2.4"
   },
   "peerDependencies": {
     "react": ">=18",

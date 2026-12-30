@@ -35,7 +35,7 @@ Or skip the install and use a CDN — no npm required:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.4/orkify-chat.js"
   integrity="sha384-lgHVkRYJPWQsUo2+ZbgfOeTIq0GABrmFHcP/nV5+tHk8Hng0uTzHvhliPGpxcOzh"
   crossorigin="anonymous"
   data-widget-key="YOUR_KEY"
@@ -52,7 +52,7 @@ Served from npm via jsDelivr, no hosting needed:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.4/orkify-chat.js"
   integrity="sha384-lgHVkRYJPWQsUo2+ZbgfOeTIq0GABrmFHcP/nV5+tHk8Hng0uTzHvhliPGpxcOzh"
   crossorigin="anonymous"
   data-widget-key="YOUR_KEY"
@@ -160,7 +160,7 @@ Or with the script tag:
 
 ```html
 <script
-  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.3/orkify-chat.js"
+  src="https://cdn.jsdelivr.net/npm/@orkify/chat@1.2.4/orkify-chat.js"
   integrity="sha384-lgHVkRYJPWQsUo2+ZbgfOeTIq0GABrmFHcP/nV5+tHk8Hng0uTzHvhliPGpxcOzh"
   crossorigin="anonymous"
   data-widget-key="YOUR_KEY"

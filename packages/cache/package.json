@@ -1,6 +1,6 @@
 {
   "name": "@orkify/cache",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Framework-agnostic shared cache for orkify-managed Node.js processes & clusters",
   "keywords": [
     "cache",
