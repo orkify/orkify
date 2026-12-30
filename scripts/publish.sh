@@ -150,6 +150,14 @@ if [[ -n "$BUMP" ]]; then
     bold "Current version $CURRENT is not yet published — reusing (previous bump likely failed)"
     NEW_VERSION="$CURRENT"
   else
+    # A release comes from what is on GitHub and went through CI there. Not checked
+    # on a second try after a failed publish, when the bump itself is the change.
+    [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]] ||
+      die "There are uncommitted changes. Commit or stash them first."
+    git -C "$ROOT" fetch --quiet origin || die "git fetch failed"
+    [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$(git -C "$ROOT" rev-parse origin/main)" ]] ||
+      die "HEAD is not origin/main. Push first and wait for CI."
+
     NEW_VERSION=$(bump_version "$ROOT" "$BUMP" "$PREID")
     bold "Bumping: $CURRENT → $NEW_VERSION"
 
@@ -196,10 +204,12 @@ fi
 
 echo ""
 
-# ── Build ────────────────────────────────────────────────────────────────────
+# ── Build and check ──────────────────────────────────────────────────────────
 
-bold "Building..."
-(cd "$ROOT" && npm run build) || die "Build failed"
+# Before the first package goes out: only the CLI runs the checks on its own
+# (prepack), and it is published last
+bold "Building and running checks..."
+(cd "$ROOT" && npm run check) || die "Checks failed, nothing was published"
 echo ""
 
 # ── Publish ──────────────────────────────────────────────────────────────────
