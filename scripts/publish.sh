@@ -130,13 +130,10 @@ echo ""
 # ── Audit ────────────────────────────────────────────────────────────────────
 
 bold "Running audit..."
-(cd "$ROOT" && npm audit --audit-level=moderate) || {
-  echo ""
-  bold "Vulnerabilities found — running npm audit fix..."
-  (cd "$ROOT" && npm audit fix) || die "npm audit fix failed"
-  (cd "$ROOT" && npm audit --audit-level=moderate) || die "Audit still failing after fix"
-  green "Audit clean after fix"
-}
+# No automatic fix: it would publish dependencies that no test has run against
+(cd "$ROOT" && npm audit --audit-level=moderate) ||
+  die "Audit found vulnerabilities. Fix them in a commit, wait for CI, then publish again."
+green "Audit clean"
 echo ""
 
 # ── Bump versions ────────────────────────────────────────────────────────────
