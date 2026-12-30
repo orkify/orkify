@@ -233,7 +233,9 @@ describe('DeployExecutor.execute() — local deploy', () => {
     const emitter = new EventEmitter();
     const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -327,6 +329,78 @@ describe('DeployExecutor.execute() — local deploy', () => {
       orchestrator.reconcile.mockResolvedValue(FAILED);
       const { result } = await run(orchestrator, 2);
       expect(result.error).toContain('previous version failed to reload: app');
+    });
+
+    it('rolls back when the processes cannot be started at all', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.reconcile.mockRejectedValueOnce(new Error('Script not found: dist/server.js'));
+      const { result, phases } = await run(orchestrator, 2);
+
+      expect(result).toEqual({
+        success: false,
+        error: 'New version failed to start: Script not found: dist/server.js, rolled back',
+      });
+      expect(phases.at(-1)).toBe('rolled_back');
+      expect(readlinkSync(join(tempDir, 'deploys', 'current'))).toContain('local-1');
+      // The processes that already run the new version go back as well
+      expect(orchestrator.reconcile).toHaveBeenCalledTimes(3);
+      const [first, , rolledBack] = deploymentIds(orchestrator);
+      expect(rolledBack).toBe(first);
+    });
+
+    it('says so when the previous release cannot be started either', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.reconcile.mockRejectedValue(new Error('no space left'));
+      const { result, phases } = await run(orchestrator, 2);
+      expect(result.error).toContain('previous version failed to reload: no space left');
+      expect(phases.at(-1)).toBe('rolled_back');
+    });
+
+    it('rolls back on an error without a message', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.reconcile.mockRejectedValueOnce(new Error());
+      const { result } = await run(orchestrator, 2);
+      expect(result.error).toBe('New version failed to start: unknown error, rolled back');
+    });
+
+    it('brings the snapshot up to date after a deploy that succeeded, and only then', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      expect((await run(orchestrator, 1)).result).toEqual({ success: true });
+      expect(orchestrator.refreshSnapshot).toHaveBeenCalledTimes(1);
+      orchestrator.reconcile.mockResolvedValueOnce(FAILED);
+      await run(orchestrator, 2);
+      expect(orchestrator.refreshSnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not fail a deploy because the snapshot could not be written', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      orchestrator.refreshSnapshot.mockRejectedValueOnce(new Error('disk full'));
+      const { result, phases } = await run(orchestrator, 1);
+      expect(result).toEqual({ success: true });
+      expect(phases.at(-1)).toBe('success');
+    });
+
+    it('rolls back when a process does not pass its health check', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      await run(orchestrator, 1);
+      orchestrator.findUnhealthy.mockResolvedValueOnce(['app']);
+      const { result, phases } = await run(orchestrator, 2);
+      expect(result.error).toBe('New version failed to start: app, rolled back');
+      expect(phases.at(-1)).toBe('rolled_back');
+      expect(orchestrator.reconcile).toHaveBeenCalledTimes(3);
+    });
+
+    it('fails when nothing starts and there is nothing to roll back to', async () => {
+      const orchestrator = createMockOrchestrator(OK);
+      orchestrator.reconcile.mockRejectedValueOnce(new Error('Script not found: x'));
+      const { result, phases } = await run(orchestrator, 1);
+      expect(result.error).toBe(
+        'New version failed to start: Script not found: x and no previous version to rollback to'
+      );
+      expect(phases.at(-1)).toBe('failed');
     });
 
     it('fails when there is nothing to roll back to', async () => {
@@ -477,7 +551,9 @@ describe('DeployExecutor — progress and output callbacks', () => {
     const reconcile = vi
       .fn()
       .mockResolvedValue({ started: ['app'], reloaded: [], deleted: [], failed: [] });
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -665,7 +741,9 @@ describe('DeployExecutor — runtime NODE_ENV default', () => {
     const emitter = new EventEmitter();
     const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -852,7 +930,9 @@ describe('DeployExecutor — telemetry lifecycle events', () => {
     const emitter = new EventEmitter();
     const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -978,7 +1058,9 @@ describe('DeployExecutor — verifySha256', () => {
     const emitter = new EventEmitter();
     const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -1066,7 +1148,9 @@ describe('DeployExecutor — monitorCrashWindow', () => {
     const emitter = new EventEmitter();
     const result = reconcileResult ?? { started: ['app'], reloaded: [], deleted: [], failed: [] };
     const reconcile = vi.fn().mockResolvedValue(result);
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {
@@ -1204,7 +1288,9 @@ describe('DeployExecutor — cleanupOldReleases', () => {
     const reconcile = vi
       .fn()
       .mockResolvedValue({ started: ['app'], reloaded: [], deleted: [], failed: [] });
-    return Object.assign(emitter, { reconcile });
+    const findUnhealthy = vi.fn().mockResolvedValue([]);
+    const refreshSnapshot = vi.fn().mockResolvedValue(true);
+    return Object.assign(emitter, { reconcile, findUnhealthy, refreshSnapshot });
   }
 
   function createStubTelemetry() {

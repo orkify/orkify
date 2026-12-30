@@ -932,6 +932,59 @@ describe('ManagedProcess edge cases', () => {
         expect(await done).toBe(true);
       });
 
+      it('creates the cron secret when a release brings the first cron jobs', async () => {
+        const { container, primary, send } = createCluster();
+        expect(container.cronSecret).toBeUndefined();
+        const cron = [{ schedule: '* * * * *', path: '/api/cron/a' }];
+        const done = container.reload({ env: {}, cwd: '/new', cron });
+        expect(container.cronSecret).toMatch(/^[0-9a-f]{64}$/);
+        // The new workers are started with what is sent here
+        expect(send.mock.calls[0][0].env.ORKIFY_CRON_SECRET).toBe(container.cronSecret);
+        expect(container.config.cron).toEqual(cron);
+        primary.emit('message', { type: 'reload:complete', results: [{ status: 'success' }] });
+        await done;
+      });
+
+      it('keeps the cron secret when a release changes or removes the cron jobs', async () => {
+        const cron = [{ schedule: '* * * * *', path: '/api/cron/a' }];
+        const container = new ManagedProcess(
+          0,
+          createConfig({ workerCount: 2, execMode: ExecMode.CLUSTER, cron })
+        );
+        const send = vi.fn();
+        const primary = Object.assign(new EventEmitter(), {
+          connected: true,
+          stdout: null,
+          stderr: null,
+          send,
+        });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const internal = container as any;
+        internal.clusterPrimary = primary;
+        internal.setupClusterHandlers(primary);
+        const secret = container.cronSecret;
+        expect(secret).toMatch(/^[0-9a-f]{64}$/);
+
+        for (const next of [[{ schedule: '0 * * * *', path: '/api/cron/b' }], [], undefined]) {
+          const done = container.reload({ env: {}, cwd: '/new', cron: next });
+          expect(container.cronSecret).toBe(secret);
+          expect(send.mock.calls.at(-1)?.[0].env.ORKIFY_CRON_SECRET).toBe(secret);
+          expect(container.config.cron).toEqual(next);
+          primary.emit('message', { type: 'reload:complete', results: [{ status: 'success' }] });
+          await done;
+        }
+      });
+
+      it('leaves the cron jobs alone on a plain reload', async () => {
+        const cron = [{ schedule: '* * * * *', path: '/api/cron/a' }];
+        const { container, primary } = createCluster();
+        container.config.cron = cron;
+        const done = container.reload();
+        expect(container.config.cron).toEqual(cron);
+        primary.emit('message', { type: 'reload:complete', results: [{ status: 'success' }] });
+        await done;
+      });
+
       it('sends no environment for a plain reload', async () => {
         const { container, primary, send } = createCluster();
         const done = container.reload();

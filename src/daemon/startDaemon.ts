@@ -10,6 +10,7 @@ import {
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type {
+  CronJob,
   DeployCommand,
   DeployLocalPayload,
   DeployOptions,
@@ -257,15 +258,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   const mcp = new McpController(configStore, (capable) => telemetry?.setMcpCapable(capable));
 
+  /** Bring back the MCP server of a snapshot, unless one is set up already. */
+  async function restoreMcp(saved: McpStartPayload | undefined): Promise<void> {
+    if (!saved || mcp.getOptions()) return;
+    try {
+      await mcp.start(saved);
+    } catch (err) {
+      console.error('Failed to restore MCP server:', (err as Error).message);
+    }
+  }
+
   // Forward logs to connected clients
   orchestrator.on('log', (data) => {
     server.broadcastLog(data.processName, data);
   });
 
-  // Unregister cron jobs when a process is stopped or deleted
-  orchestrator.on('process:stop', ({ processName }: { processName: string }) => {
-    cronScheduler.unregister(processName);
-  });
+  // The one place that tells the scheduler: whenever a process starts, is reloaded
+  // into a release with other jobs, or is deleted. Not when it is stopped: the
+  // scheduler skips a process that is not up, and it may be started again.
+  orchestrator.on(
+    'cron:change',
+    ({ processName, cron }: { processName: string; cron: CronJob[] }) => {
+      if (cron.length) cronScheduler.register(processName, cron);
+      else cronScheduler.unregister(processName);
+    }
+  );
 
   // Register handlers
   server.registerHandler(IPCMessageType.UP, async (request) => {
@@ -284,10 +301,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
     const payload = request.payload as UpPayload;
     const info = await orchestrator.up(payload);
-
-    if (payload.cron?.length) {
-      cronScheduler.register(payload.name ?? info.name, payload.cron);
-    }
 
     return createResponse(request.id, true, info);
   });
@@ -313,9 +326,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   server.registerHandler(IPCMessageType.DELETE, async (request) => {
     const payload = request.payload as TargetPayload;
     const results = await orchestrator.delete(payload.target);
-    for (const info of results) {
-      cronScheduler.unregister(info.name);
-    }
     return createResponse(request.id, true, results);
   });
 
@@ -351,23 +361,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   server.registerHandler(IPCMessageType.RESTORE, async (request) => {
     const payload = request.payload as RestorePayload | undefined;
-    const { processes, configs, mcpState } = await orchestrator.restoreFromSnapshot(payload?.file);
+    const { processes, mcpState } = await orchestrator.restoreFromSnapshot(payload?.file);
 
-    // Re-register cron jobs from restored configs
-    for (const config of configs) {
-      if (config.cron?.length) {
-        cronScheduler.register(config.name, config.cron);
-      }
-    }
-
-    // Restore MCP HTTP server if it was running when snapshot was taken
-    if (mcpState && !mcp.getOptions()) {
-      try {
-        await mcp.start(mcpState);
-      } catch (err) {
-        console.error('Failed to restore MCP server:', (err as Error).message);
-      }
-    }
+    await restoreMcp(mcpState);
 
     return createResponse(request.id, true, processes);
   });
@@ -375,13 +371,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
   server.registerHandler(IPCMessageType.RESTORE_CONFIGS, async (request) => {
     const configs = request.payload as ProcessConfig[];
     const results = await orchestrator.restoreFromMemory(configs);
-
-    // Re-register cron jobs from restored configs
-    for (const config of configs) {
-      if (config.cron?.length) {
-        cronScheduler.register(config.name, config.cron);
-      }
-    }
 
     return createResponse(request.id, true, results);
   });
@@ -492,6 +481,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       if (!result.success) {
         return createResponse(request.id, false, undefined, result.error);
       }
+      await restoreMcp(await orchestrator.getSavedMcp());
       return createResponse(request.id, true, { deployed: true, version: p.version });
     } else {
       // Current is latest — reconcile from local with secrets
@@ -506,13 +496,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         cwd: currentLink,
       }));
       const result = await orchestrator.reconcile(configs, releaseEnv(currentLink, p.secrets));
-
-      // Register cron jobs for started/restarted processes
-      for (const config of configs) {
-        if (config.cron?.length) {
-          cronScheduler.register(config.name, config.cron);
-        }
-      }
+      await restoreMcp(await orchestrator.getSavedMcp());
 
       return createResponse(request.id, true, result);
     }

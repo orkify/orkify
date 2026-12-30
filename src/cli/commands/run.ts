@@ -170,11 +170,6 @@ export const runCommand = new Command('run')
       process.exit(1);
     }
 
-    // Register cron jobs with the scheduler
-    if (payload.cron?.length) {
-      ctx.cronScheduler.register(info.name, payload.cron);
-    }
-
     if (!silent) {
       console.log(chalk.cyan(`[orkify] Starting ${printable(info.name)} in foreground mode`));
       if (workerCount > 1) {

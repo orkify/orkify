@@ -1,10 +1,11 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { connect } from 'node:net';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { connect, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { freePort } from './isolated-home.js';
-import { httpGet, orkify, waitForPortFree, waitForWorkersOnline } from './test-utils.js';
+import { freePort, IsolatedHome } from './isolated-home.js';
+import { IS_WINDOWS } from './setup.js';
+import { eventually, orkify, waitForPortFree, waitForWorkersOnline } from './test-utils.js';
 
 const APP = `
 import { createRequire } from 'node:module';
@@ -16,26 +17,36 @@ require('@socket.io/sticky').setupWorker(new Server(server));
 server.listen(0, '127.0.0.1');
 `;
 
-/** An IPv4 address of this machine that other machines can reach, if it has one. */
-const outside = Object.values(networkInterfaces())
-  .flat()
-  .find((address) => address?.family === 'IPv4' && !address.internal)?.address;
+// The two loopback addresses stand for two interfaces: both are always reachable
+// from this machine, so only what the balancer listens on decides the outcome.
+const IPV4 = '127.0.0.1';
+const IPV6 = '::1';
 
-/** Whether a TCP connection to the address is accepted. */
-function accepts(host: string, port: number): Promise<boolean> {
+/** Whether this machine has the IPv6 loopback address at all. */
+const hasIPv6 = await new Promise<boolean>((resolve) => {
+  const server = createServer();
+  server.once('error', () => resolve(false));
+  server.listen(0, IPV6, () => server.close(() => resolve(true)));
+});
+
+/** Whether a request to the address is answered by the app. */
+function answers(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect(port, host);
+    let response = '';
     socket.setTimeout(3000, () => socket.destroy());
-    socket.on('connect', () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.on('close', () => resolve(false));
+    socket.on('connect', () =>
+      socket.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+    );
+    socket.on('data', (data) => (response += data));
     socket.on('error', () => {});
+    socket.on('close', () =>
+      resolve(response.startsWith('HTTP/1.1 200') && response.endsWith('ok'))
+    );
   });
 }
 
-describe('address of the sticky balancer', () => {
+describe.runIf(hasIPv6)('address of the sticky balancer', () => {
   const appName = 'test-sticky-host';
   let tempDir: string;
   let script: string;
@@ -55,39 +66,36 @@ describe('address of the sticky balancer', () => {
 
   afterEach(async () => {
     orkify(`delete ${appName}`);
-    await waitForPortFree(port);
+    await waitForPortFree(port, IPV4);
+    await waitForPortFree(port, IPV6);
   });
 
   afterAll(() => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it.runIf(outside)('is reachable from this machine only by default', async () => {
+  it('listens on 127.0.0.1 only by default', async () => {
     await start();
-    expect((await httpGet(`http://127.0.0.1:${port}/`)).status).toBe(200);
-    expect(await accepts(outside as string, port)).toBe(false);
+    await eventually(async () => expect(await answers(IPV4, port)).toBe(true));
+    expect(await answers(IPV6, port)).toBe(false);
   });
 
-  it.runIf(outside)('listens on all interfaces with --host 0.0.0.0', async () => {
+  it('listens on the given address only', async () => {
+    await start(`--host ${IPV6}`);
+    await eventually(async () => expect(await answers(IPV6, port)).toBe(true));
+    expect(await answers(IPV4, port)).toBe(false);
+  });
+
+  it('listens on all IPv4 interfaces with --host 0.0.0.0', async () => {
     await start('--host 0.0.0.0');
-    expect((await httpGet(`http://127.0.0.1:${port}/`)).status).toBe(200);
-    expect((await httpGet(`http://${outside}:${port}/`)).status).toBe(200);
+    await eventually(async () => expect(await answers(IPV4, port)).toBe(true));
+    expect(await answers(IPV6, port)).toBe(false);
   });
 
-  it.runIf(outside)('listens on the given address only', async () => {
-    await start(`--host ${outside}`);
-    expect((await httpGet(`http://${outside}:${port}/`)).status).toBe(200);
-    expect(await accepts('127.0.0.1', port)).toBe(false);
-  });
-
-  it.runIf(outside)('keeps the address across snap and restore', async () => {
-    await start('--host 0.0.0.0');
-    orkify('snap');
-    orkify(`delete ${appName}`);
-    await waitForPortFree(port);
-    orkify('restore');
-    await waitForWorkersOnline(appName, 2);
-    expect((await httpGet(`http://${outside}:${port}/`)).status).toBe(200);
+  it('listens on all interfaces with --host ::', async () => {
+    await start('--host ::');
+    await eventually(async () => expect(await answers(IPV6, port)).toBe(true));
+    expect(await answers(IPV4, port)).toBe(true);
   });
 
   it('refuses a host that is not an IP address', async () => {
@@ -95,7 +103,49 @@ describe('address of the sticky balancer', () => {
     const output = orkify(
       `up ${script} -n ${appName} -w 2 --sticky --port ${port} --host example.com`
     );
-    expect(output).toContain('--host');
+    expect(output).toContain('--host must be an IP address');
     expect(orkify('list')).not.toContain(appName);
   });
+});
+
+// A daemon of its own: `restore` in the shared one would bring back the processes
+// of other test files. Not on Windows, where all daemons of a user share one pipe.
+describe.runIf(hasIPv6 && !IS_WINDOWS)('address of the sticky balancer after a restore', () => {
+  let home: IsolatedHome;
+
+  beforeAll(() => {
+    home = new IsolatedHome();
+  });
+  afterAll(() => home.remove());
+
+  it('is the one the process was started with', async () => {
+    const script = join(home.path, 'app.mjs');
+    writeFileSync(script, APP);
+    const port = await freePort();
+    const online = () =>
+      eventually(async () => expect(await answers(IPV6, port)).toBe(true), 30_000);
+
+    home.run([
+      'up',
+      script,
+      '-n',
+      'app',
+      '-w',
+      '2',
+      '--sticky',
+      '--port',
+      String(port),
+      '--host',
+      IPV6,
+    ]);
+    await online();
+    home.run(['snap']);
+    expect(home.read('snapshot.yml')).toMatch(/"?host"?: ['"]?::1/);
+
+    home.run(['kill', '--force']);
+    await waitForPortFree(port, IPV6);
+    home.run(['restore']);
+    await online();
+    expect(await answers(IPV4, port)).toBe(false);
+  }, 90_000);
 });

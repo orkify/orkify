@@ -134,7 +134,7 @@ orkify run app.js -w 4
 -n, --name <name>         Process name
 -w, --workers <number>  Number of workers (0 = CPU cores, -1 = CPUs-1)
 --watch                   Watch for file changes and reload (up only)
---watch-paths <paths...>  Specific paths to watch (up only)
+--watch-paths <paths...>  Specific paths to watch, relative to --cwd (up only)
 --cwd <path>              Working directory
 --node-args="<args>"      Arguments passed to Node.js (quoted)
 --args="<args>"           Arguments passed to your script (quoted)
@@ -263,7 +263,11 @@ The flow:
 3. If 2xx response → worker is declared online (old worker can be stopped during reload)
 4. If all retries fail → worker is treated as failed
 
-This applies to **all reloads**, not just deploys. If `--health-check` is set but `--port` is not, the health check is skipped.
+This applies to **all cluster reloads**, not just deploys.
+
+A **deploy** also checks every app after starting or restarting it, in fork mode too: once all workers are ready, the endpoint has to answer with 2xx within the same 3 attempts. Otherwise the deploy fails and the previous release is rolled back.
+
+If `--health-check` is set but `--port` is not, reloads and deploys skip the health check.
 
 ## Graceful Shutdown
 
@@ -563,7 +567,7 @@ mcp:
   cors: '*'
 ```
 
-The `mcp` section is only present when the MCP HTTP server is running at snapshot time. Old snapshots without `mcp` are loaded normally — `orkify restore` skips MCP startup in that case.
+The `mcp` section is only present when the MCP HTTP server is running at snapshot time, or set up with `--advanced-http`. It is also used when `orkify restore` starts a deployed release. With `--advanced-http` the server listens again once the dashboard has sent its config; keys are never part of the snapshot. Old snapshots without `mcp` are loaded normally — `orkify restore` skips MCP startup in that case.
 
 ### Restore behavior
 
@@ -572,6 +576,8 @@ The `mcp` section is only present when the MCP HTTP server is running at snapsho
 1. **With `ORKIFY_API_KEY` + a deploy from the dashboard** — orkify starts the release that was last deployed with success on this server. The files come from disk, the secrets from the dashboard. If the files are gone, exactly that artifact is downloaded again. If the dashboard cannot be reached, orkify falls back to the local snapshot file, and without a snapshot it starts the release only if it was deployed without secrets.
 2. **Without API key or deploy, or after `orkify deploy local`** — orkify goes straight to the local snapshot file (`~/.orkify/snapshot.yml`).
 3. **`--no-remote`** — skips the dashboard entirely, always uses the local snapshot.
+
+Every successful deploy brings an existing `~/.orkify/snapshot.yml` up to date, so the snapshot never starts a new release with the settings of an older one. It is saved the way you saved it: a snapshot made with `--no-env` stays without environment variables, and its `mcp` section is kept. Without a snapshot none is created, and snapshots in other files are left alone.
 
 On a new server with neither a deploy nor a snapshot, orkify asks the dashboard for the last successful deployment of this agent and installs it. An artifact that was only uploaded is not installed.
 

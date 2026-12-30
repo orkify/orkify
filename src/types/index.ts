@@ -173,6 +173,8 @@ export interface SavedState {
   deploy?: DeploySettings;
   processes: ProcessConfig[];
   mcp?: McpStartPayload;
+  /** Saved with `--no-env`: a refresh after a deploy leaves the environment out as well */
+  noEnv?: boolean;
 }
 
 export type McpTransport = 'advanced-http' | 'simple-http';
@@ -404,6 +406,8 @@ export interface ReloadUpdate {
   env: Record<string, string>;
   cwd: string;
   framework?: ProcessConfig['framework'];
+  /** The daemon runs the cron jobs, so the app does not have to restart for other ones. */
+  cron?: ProcessConfig['cron'];
 }
 
 export interface TelemetryPayload {

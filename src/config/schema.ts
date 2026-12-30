@@ -67,7 +67,7 @@ export function validateLogsOptions(options: unknown): LogsOptions {
 }
 
 export const mcpStateSchema = z.object({
-  transport: z.literal('simple-http'),
+  transport: z.enum(['simple-http', 'advanced-http']),
   port: z.number().int().positive(),
   bind: z.string().min(1),
   cors: z.string().optional(),

@@ -86,16 +86,22 @@ describe('Fork Mode', () => {
 
     // Should use fork mode, not cluster mode
     expect(output).toContain('Mode: fork');
-    expect(output).not.toContain('cluster');
+    // Only its own row: the table also lists what other test files left behind
+    const row = (text: string) => text.split('\n').find((line) => line.includes(appName + ' '));
+    expect(output).not.toContain('Mode: cluster');
 
     await waitForProcessOnline(appName);
 
     // List should show fork mode, no workers
     const list = orkify('list');
-    expect(list).toContain('fork');
-    expect(list).not.toContain('cluster');
-    expect(list).not.toContain('worker 0');
-    expect(list).not.toContain('worker 1');
+    expect(row(output)).toContain('fork');
+    expect(row(list)).toContain('fork');
+    expect(row(list)).not.toContain('cluster');
+    // A cluster shows its workers in the rows right below its own
+    const lines = list.split('\n');
+    const below = lines.slice(lines.findIndex((line) => line.includes(appName + ' ')) + 1);
+    const next = below.find((line) => line.includes('│'));
+    expect(next ?? '').not.toContain('worker');
   }, 10000);
 });
 

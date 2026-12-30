@@ -3,6 +3,7 @@ import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { parse, stringify } from 'yaml';
 import type { McpStartPayload, ProcessConfig, SavedState } from '../types/index.js';
+import { textEnv } from '../child-env.js';
 import { validateMcpState } from '../config/schema.js';
 import { SNAPSHOT_FILE } from '../constants.js';
 import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
@@ -16,9 +17,10 @@ export class StateStore {
     this.filePath = filePath;
   }
 
-  async save(processes: ProcessConfig[], mcp?: McpStartPayload): Promise<void> {
+  async save(processes: ProcessConfig[], mcp?: McpStartPayload, noEnv?: boolean): Promise<void> {
     const state: SavedState = {
       version: STATE_VERSION,
+      ...(noEnv ? { noEnv } : {}),
       processes,
       ...(mcp ? { mcp } : {}),
     };
@@ -59,17 +61,8 @@ export class StateStore {
 
       const processes = state?.processes || [];
 
-      // Coerce env values to strings — YAML parses unquoted values like
-      // `PORT: 3000` as numbers and `VERBOSE: yes` as booleans.  Environment
-      // variables must always be strings.
       for (const proc of processes) {
-        if (proc.env && typeof proc.env === 'object') {
-          for (const [key, value] of Object.entries(proc.env)) {
-            if (typeof value !== 'string') {
-              proc.env[key] = value === null || value === undefined ? '' : String(value);
-            }
-          }
-        }
+        if (proc.env && typeof proc.env === 'object') proc.env = textEnv(proc.env);
       }
 
       const mcp = validateMcpState(state?.mcp) ? (state.mcp as McpStartPayload) : undefined;

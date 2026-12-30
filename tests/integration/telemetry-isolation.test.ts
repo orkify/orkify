@@ -115,7 +115,8 @@ describe.skipIf(IS_WINDOWS)('reports from a public error route', () => {
       expect(messages).toEqual(expect.arrayContaining(['time', 'position']));
     }, 40_000);
     expect(errors().every((e) => Math.abs(e.timestamp - Date.now()) < 60_000)).toBe(true);
-    expect(commandPolls).toBeGreaterThan(0);
+    // The daemon asks for commands after the answer to the telemetry, so a moment later
+    await eventually(() => expect(commandPolls).toBeGreaterThan(0), 15_000);
   });
 
   it(

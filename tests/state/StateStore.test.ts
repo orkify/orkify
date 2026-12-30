@@ -187,6 +187,15 @@ describe('StateStore', () => {
       });
     });
 
+    it.each(['simple-http', 'advanced-http'] as const)(
+      'restores the %s transport',
+      async (transport) => {
+        const mcp: McpStartPayload = { transport, port: 9090, bind: '127.0.0.1', cors: '*' };
+        await store.save([createTestConfig('app')], mcp);
+        expect((await store.loadFull()).mcp).toEqual(mcp);
+      }
+    );
+
     it('returns mcp undefined for old snapshots without mcp', async () => {
       await store.save([createTestConfig('app')]);
 

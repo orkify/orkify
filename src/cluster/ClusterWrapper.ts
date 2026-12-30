@@ -59,6 +59,7 @@ interface WorkerState {
   stale: boolean;
   stopping: boolean; // orkify is ending this worker, so its exit is not a crash
   startedAt: number;
+  address?: { address: null | string; port: number }; // what it listens on first
 }
 
 const workers = new Map<number, WorkerState>();
@@ -66,6 +67,7 @@ const stickySessions = new StickySessions<WorkerState>();
 const freeSlots = new Set<number>();
 let isShuttingDown = false;
 let isReloading = false;
+const memoryRestarts = new Map<number, Promise<void>>(); // slots being replaced by restartWorker
 const reloadCandidateWorkerIds = new Set<number>(); // cluster worker.id values of temp replacement workers
 let stickyServer: null | Server = null;
 const cachePrimary = new CachePrimary(PROCESS_NAME);
@@ -116,15 +118,12 @@ function setupCluster(): void {
 
   cluster.on('listening', (worker, address) => {
     const state = findWorkerState(worker);
+    if (state) state.address ??= { address: address.address, port: address.port };
     if (state && !state.ready) {
       state.ready = true;
       log(`Worker ${state.id} listening on ${address.address || '*'}:${address.port}`);
       if (!reloadCandidateWorkerIds.has(worker.id) && process.send) {
-        process.send({
-          type: 'worker:listening',
-          workerId: state.id,
-          address: { address: address.address, port: address.port },
-        });
+        process.send({ type: 'worker:listening', workerId: state.id, address: state.address });
       }
     }
   });
@@ -387,11 +386,14 @@ async function reload(update: ReloadMessage): Promise<void> {
   const slotResults: SlotResult[] = [];
 
   try {
+    // They add and remove workers too. New ones do not start while `isReloading` is set.
+    await Promise.all(memoryRestarts.values());
+
     applyReloadUpdate(update);
     log(`Starting rolling reload of ${workers.size} workers...`);
 
-    // Get current worker states
-    const oldWorkers = Array.from(workers.values());
+    // Get current worker states, without those that are just exiting
+    const oldWorkers = Array.from(workers.values()).filter((w) => !w.stopping);
 
     for (const oldState of oldWorkers) {
       if (isShuttingDown) break;
@@ -439,7 +441,8 @@ async function reload(update: ReloadMessage): Promise<void> {
           if (process.send) {
             process.send({ type: 'worker:online', workerId: slotId, pid: newState.pid });
             if (newState.ready) {
-              process.send({ type: 'worker:listening', workerId: slotId });
+              const { address } = newState;
+              process.send({ type: 'worker:listening', workerId: slotId, address });
             }
           }
 
@@ -505,9 +508,15 @@ async function reload(update: ReloadMessage): Promise<void> {
   }
 }
 
-async function restartWorker(slotId: number): Promise<void> {
-  if (isShuttingDown || isReloading) return;
+function restartWorker(slotId: number): void {
+  if (isShuttingDown || isReloading || memoryRestarts.has(slotId)) return;
+  memoryRestarts.set(
+    slotId,
+    replaceWorker(slotId).finally(() => memoryRestarts.delete(slotId))
+  );
+}
 
+async function replaceWorker(slotId: number): Promise<void> {
   const oldState = Array.from(workers.values()).find((w) => w.id === slotId);
   if (!oldState) return;
 
@@ -531,7 +540,7 @@ async function restartWorker(slotId: number): Promise<void> {
     if (process.send) {
       process.send({ type: 'worker:online', workerId: slotId, pid: newState.pid });
       if (newState.ready) {
-        process.send({ type: 'worker:listening', workerId: slotId });
+        process.send({ type: 'worker:listening', workerId: slotId, address: newState.address });
       }
     }
   } catch {
@@ -702,7 +711,7 @@ process.on('message', async (message: unknown) => {
       await reload(msg as ReloadMessage);
       break;
     case 'restart-worker':
-      await restartWorker(msg.workerId as number);
+      restartWorker(msg.workerId as number);
       break;
     case 'shutdown':
       if (msg.persistCache) {

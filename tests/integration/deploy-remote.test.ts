@@ -293,6 +293,36 @@ processes:
     expect(downloads).toEqual([1]);
   }, 90_000);
 
+  it('restore brings back the MCP server together with the deployed release', async () => {
+    await install(1);
+    const mcpPort = await freePort();
+    await cli(['mcp', 'keygen']);
+    await cli(['mcp', '--simple-http', '--port', String(mcpPort)]);
+    await cli(['snap']);
+    await reboot();
+
+    expect((await cli(['restore'])).output).toContain('Restored v1 from local deploy');
+    expect((await app()).version).toBe('v1');
+    expect((await cli(['mcp', 'status'])).output).toContain(
+      `(simple-http) on http://127.0.0.1:${mcpPort}/mcp`
+    );
+  }, 90_000);
+
+  it('restore brings back an MCP server that the dashboard controls', async () => {
+    await install(1);
+    const mcpPort = await freePort();
+    await cli(['mcp', '--advanced-http', '--port', String(mcpPort)]);
+    await cli(['snap']);
+    await reboot();
+
+    for (const args of [['restore'], ['restore', '--no-remote']]) {
+      await cli(args);
+      // This dashboard does not enable it, so it waits like before the restart
+      expect((await cli(['mcp', 'status'])).output).toContain('not listening (advanced-http)');
+      await reboot();
+    }
+  }, 120_000);
+
   it('restore uses the previous release after an interrupted deploy', async () => {
     await install(1);
     crashWindow = 60;

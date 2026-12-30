@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -249,6 +249,107 @@ describe('Orchestrator edge cases', () => {
       } finally {
         await orchestrator.shutdown();
       }
+    }, 15000);
+  });
+
+  describe('refreshSnapshot after a deploy', () => {
+    async function withApp(
+      stateFile: string,
+      run: (orchestrator: Orchestrator) => Promise<void>
+    ): Promise<void> {
+      const orchestrator = new Orchestrator();
+      try {
+        await orchestrator.up({
+          script: scriptPath,
+          name: 'deployed-app',
+          workers: 1,
+          cwd: tempDir,
+          env: { SECRET: 'new-secret', NEXT_DEPLOYMENT_ID: 'v2' },
+        });
+        await allAppsReady(orchestrator);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (orchestrator as any).stateStore = new StateStore(stateFile);
+        await run(orchestrator);
+      } finally {
+        await orchestrator.shutdown();
+      }
+    }
+
+    const oldProcess = (env: Record<string, string>) => ({
+      name: 'deployed-app',
+      script: '/old/release/app.js',
+      cwd: '/old/release',
+      workerCount: 1,
+      env,
+    });
+
+    const read = async (stateFile: string) => {
+      const { parse } = await import('yaml');
+      return parse(readFileSync(stateFile, 'utf-8'));
+    };
+
+    it('does not create a snapshot when there is none', async () => {
+      const stateFile = join(tempDir, 'snapshot.yml');
+      await withApp(stateFile, async (orchestrator) => {
+        expect(await orchestrator.refreshSnapshot()).toBe(false);
+        expect(existsSync(stateFile)).toBe(false);
+      });
+    }, 15000);
+
+    it('replaces the processes of an existing snapshot with the running ones', async () => {
+      const stateFile = join(tempDir, 'snapshot.yml');
+      const mcp = { transport: 'simple-http', port: 8787, bind: '127.0.0.1', cors: '*' };
+      const { stringify } = await import('yaml');
+      writeFileSync(
+        stateFile,
+        stringify({
+          version: 1,
+          processes: [oldProcess({ SECRET: 'old-secret', NEXT_DEPLOYMENT_ID: 'v1' })],
+          mcp,
+        })
+      );
+      await withApp(stateFile, async (orchestrator) => {
+        expect(await orchestrator.refreshSnapshot()).toBe(true);
+        const state = await read(stateFile);
+        expect(state.processes).toHaveLength(1);
+        expect(state.processes[0].script).toBe(scriptPath);
+        expect(state.processes[0].env).toEqual({ SECRET: 'new-secret', NEXT_DEPLOYMENT_ID: 'v2' });
+        expect(state.mcp).toEqual(mcp);
+      });
+    }, 15000);
+
+    it('keeps a snapshot without environment free of it, also the second time', async () => {
+      const stateFile = join(tempDir, 'snapshot.yml');
+      await withApp(stateFile, async (orchestrator) => {
+        await orchestrator.snap({ noEnv: true });
+        for (let i = 0; i < 2; i++) {
+          expect(await orchestrator.refreshSnapshot()).toBe(true);
+          const content = readFileSync(stateFile, 'utf-8');
+          expect(content).not.toContain('new-secret');
+          expect((await read(stateFile)).processes[0].env).toEqual({});
+        }
+      });
+    }, 15000);
+
+    it('recognises a snapshot without environment from an older version', async () => {
+      const stateFile = join(tempDir, 'snapshot.yml');
+      const { stringify } = await import('yaml');
+      writeFileSync(stateFile, stringify({ version: 1, processes: [oldProcess({})] }));
+      await withApp(stateFile, async (orchestrator) => {
+        await orchestrator.refreshSnapshot();
+        expect(readFileSync(stateFile, 'utf-8')).not.toContain('new-secret');
+        expect((await read(stateFile)).processes[0].script).toBe(scriptPath);
+      });
+    }, 15000);
+
+    it('saves the environment again after a snap with it', async () => {
+      const stateFile = join(tempDir, 'snapshot.yml');
+      await withApp(stateFile, async (orchestrator) => {
+        await orchestrator.snap({ noEnv: true });
+        await orchestrator.snap();
+        await orchestrator.refreshSnapshot();
+        expect((await read(stateFile)).processes[0].env.SECRET).toBe('new-secret');
+      });
     }, 15000);
   });
 

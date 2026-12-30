@@ -172,18 +172,21 @@ export class DeployExecutor {
       swapSymlink(currentLink, releaseDir);
 
       // 7. Reconcile processes
-      const failed = await this.reconcileProcesses(currentLink, secrets);
-      let problem =
-        failed.length > 0 ? `New version failed to start: ${failed.join(', ')}` : undefined;
+      let failure = await this.activateRelease(currentLink, secrets);
+      let problem: string | undefined;
 
-      // 8. Monitor crash window
-      if (!problem && !this.options.skipMonitor) {
-        this.reportPhase('monitoring');
-        const crashWindow = deployConfig.crashWindow ?? DEPLOY_CRASH_WINDOW_DEFAULT;
-        if (!(await this.monitorCrashWindow(crashWindow))) {
-          problem = 'Workers crashed within monitoring window';
+      // 8. Health checks, and the crash window, which starts at the same time
+      if (!failure) {
+        let stable = Promise.resolve(true);
+        if (!this.options.skipMonitor) {
+          this.reportPhase('monitoring');
+          const crashWindow = deployConfig.crashWindow ?? DEPLOY_CRASH_WINDOW_DEFAULT;
+          stable = this.monitorCrashWindow(crashWindow);
         }
+        failure = (await this.orchestrator.findUnhealthy()).join(', ');
+        if (!failure && !(await stable)) problem = 'Workers crashed within monitoring window';
       }
+      if (failure) problem = `New version failed to start: ${failure}`;
 
       if (problem) {
         if (!previousDir || !existsSync(previousDir)) {
@@ -193,17 +196,22 @@ export class DeployExecutor {
         }
 
         swapSymlink(currentLink, previousDir);
-        const stuck = await this.reconcileProcesses(currentLink, secrets);
-        if (stuck.length > 0) {
-          problem += `; previous version failed to reload: ${stuck.join(', ')}`;
-        }
+        const stuck =
+          (await this.activateRelease(currentLink, secrets)) ||
+          (await this.orchestrator.findUnhealthy()).join(', ');
+        if (stuck) problem += `; previous version failed to reload: ${stuck}`;
         this.reportPhase('rolled_back', problem);
         return { success: false, error: `${problem}, rolled back` };
       }
 
-      // 9. Success — health checks are now handled per-process during reconcile/reload
+      // 9. Success
       writeDeployMeta(releaseDir, { ...meta, deployed: true });
       recordLastDeployed(deploysDir, releaseDir);
+      try {
+        await this.orchestrator.refreshSnapshot();
+      } catch (err) {
+        console.error(`[deploy] Could not update the snapshot: ${(err as Error).message}`);
+      }
       this.reportPhase('success');
 
       // 10. Cleanup old releases (preserve the previous version for rollback)
@@ -357,6 +365,21 @@ export class DeployExecutor {
       }, windowSeconds * 1000);
       timer.unref();
     });
+  }
+
+  /**
+   * Switch the processes to the release behind `current`. Returns what failed, or an
+   * empty string. An error counts as well: some processes can run the release already.
+   */
+  private async activateRelease(
+    currentLink: string,
+    secrets: Record<string, string>
+  ): Promise<string> {
+    try {
+      return (await this.reconcileProcesses(currentLink, secrets)).join(', ');
+    } catch (err) {
+      return (err as Error).message || 'unknown error';
+    }
   }
 
   /** Returns the names of processes that could not be reloaded. */

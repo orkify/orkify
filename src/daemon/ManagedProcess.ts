@@ -2,11 +2,11 @@ import { type FSWatcher, watch } from 'chokidar';
 import { type ChildProcess, fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ProcessConfig, ProcessInfo, ReloadUpdate, WorkerInfo } from '../types/index.js';
 import { childEnv } from '../child-env.js';
-import { stickyHost, stickyLocalHost } from '../cluster/sticky-host.js';
+import { stickyHost, stickyLocalHost, urlHost } from '../cluster/sticky-host.js';
 import {
   CACHE_FLUSH_TIMEOUT,
   CLUSTER_STOP_MARGIN,
@@ -20,10 +20,13 @@ import {
 import { logFile } from '../log-files.js';
 import { getProcessStats } from './process-stats.js';
 import { RotatingWriter } from './RotatingWriter.js';
-import { isCrash } from './worker-exit.js';
+import { isCrash, type WorkerExit } from './worker-exit.js';
 
 /** How long a stop still waits for the exit after SIGKILL. */
 const SIGKILL_EXIT_WAIT = 5000;
+
+/** Dot files and dependencies do not trigger a reload. */
+const NOT_WATCHED = /(^|[/\\])\.|node_modules/;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -71,6 +74,11 @@ export class ManagedProcess extends EventEmitter {
   private errWriter: null | RotatingWriter = null;
   private watcher: FSWatcher | null = null;
   private isShuttingDown = false;
+  /** Counts stops and restarts. The latest one decides whether the process runs. */
+  private transition = 0;
+  private stopRequested = false;
+  /** Deleted or replaced: nothing may start it again. */
+  private removed = false;
   private isReloading = false;
   /** A worker of the current primary has listened or sent 'ready'. */
   private hasReadyWorkers = false;
@@ -81,9 +89,11 @@ export class ManagedProcess extends EventEmitter {
   private forkReady = false;
   private forkLaunchTimer: NodeJS.Timeout | null = null;
   private detectedPort: number | undefined;
+  /** New workers start, and may listen on another port than the ones before. */
+  private portOutdated = false;
   /** IP address the detected port is bound to. */
   private detectedAddress: string | undefined;
-  readonly cronSecret: string | undefined;
+  private cronSecretValue: string | undefined;
   private primaryCreatedAt = Date.now();
   /**
    * Restarts after crashes that count towards `maxRestarts`: since the last manual
@@ -125,12 +135,17 @@ export class ManagedProcess extends EventEmitter {
     activeHandles: 0,
   };
 
+  /** Sent with every cron request, so the app can tell them from other requests. */
+  get cronSecret(): string | undefined {
+    return this.cronSecretValue;
+  }
+
   constructor(id: number, config: ProcessConfig) {
     super();
     this.id = id;
     this.config = { ...config, env: childEnv(config.env) };
     if (config.cron?.length) {
-      this.cronSecret = randomBytes(32).toString('hex');
+      this.cronSecretValue = randomBytes(32).toString('hex');
     }
     this.setupLogStreams();
   }
@@ -158,11 +173,14 @@ export class ManagedProcess extends EventEmitter {
       return;
     }
 
+    const { transition } = this;
     if (this.config.execMode === ExecMode.CLUSTER) {
       await this.startCluster();
     } else {
       await this.startFork();
     }
+    // Stopped or restarted in the meantime
+    if (transition !== this.transition) return;
 
     if (this.config.watch) {
       this.setupWatcher();
@@ -206,6 +224,7 @@ export class ManagedProcess extends EventEmitter {
 
     this.forkCreatedAt = Date.now();
     this.forkReady = false;
+    this.portOutdated = true;
     this.recentStderr = [];
     this.setupForkHandlers(this.forkProcess);
     this.startForkLaunchTimer();
@@ -372,6 +391,7 @@ export class ManagedProcess extends EventEmitter {
 
     const env = this.buildClusterEnv();
     this.hasReadyWorkers = false;
+    this.portOutdated = true;
 
     // Spawn the cluster wrapper as the primary
     // windowsHide is supported by fork() but not in TypeScript types
@@ -744,8 +764,48 @@ export class ManagedProcess extends EventEmitter {
     this.launchTimers.clear();
   }
 
+  /**
+   * Whether the app answers its health check once all its workers are ready. True
+   * without a health check, false as soon as a worker crashes.
+   */
+  async isHealthy(): Promise<boolean> {
+    const { healthCheck, port } = this.config;
+    if (!healthCheck || !port) return true;
+
+    let crashed = false;
+    const onExit = (exit: WorkerExit) => {
+      if (isCrash(exit)) crashed = true;
+    };
+    this.on('worker:exit', onExit);
+    try {
+      // Not every app reports that it is ready, e.g. when a child process binds the
+      // port. After the time limit the health check alone decides.
+      const deadline = Date.now() + LAUNCH_TIMEOUT;
+      while (!this.allWorkersReady() && Date.now() < deadline) {
+        if (crashed || !this.isRunning()) return false;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await this.checkHealth(port, healthCheck);
+      return !crashed;
+    } catch (err) {
+      console.error(`[${this.config.name}] ${(err as Error).message}`);
+      return false;
+    } finally {
+      this.off('worker:exit', onExit);
+    }
+  }
+
+  private allWorkersReady(): boolean {
+    if (this.config.execMode === ExecMode.FORK) return this.forkReady;
+    const workers = Array.from(this.clusterWorkers.values());
+    return workers.length >= this.config.workerCount && workers.every((w) => w.ready);
+  }
+
   private async checkHealth(port: number, path: string): Promise<void> {
-    const url = `http://localhost:${port}${path}`;
+    // With sticky sessions the port belongs to the balancer, which has one address
+    const balanced = this.config.sticky && this.config.execMode === ExecMode.CLUSTER;
+    const host = balanced ? urlHost(stickyLocalHost(this.config.host)) : 'localhost';
+    const url = `http://${host}:${port}${path}`;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
@@ -782,10 +842,16 @@ export class ManagedProcess extends EventEmitter {
   }
 
   private setupWatcher(): void {
-    const paths = this.config.watchPaths || [this.config.cwd];
+    const { cwd, watchPaths } = this.config;
+    // Relative to the app: the working directory of the daemon is unrelated
+    const paths = watchPaths?.map((path) => resolve(cwd, path)) ?? [cwd];
 
     this.watcher = watch(paths, {
-      ignored: /(^|[/\\])\.|node_modules/,
+      ignored: (path) => {
+        // For paths someone chose, the folders above the app do not matter
+        const inApp = watchPaths ? relative(cwd, path) : path;
+        return NOT_WATCHED.test(inApp.startsWith('..') ? path : inApp);
+      },
       persistent: true,
       ignoreInitial: true,
     });
@@ -889,8 +955,7 @@ export class ManagedProcess extends EventEmitter {
   }
 
   private async memoryRestartFork(): Promise<void> {
-    await this.stop();
-    this.isShuttingDown = false;
+    if (!(await this.stopForRestart())) return;
     this.forkReady = false;
     this.setupLogStreams();
     await this.start();
@@ -902,7 +967,29 @@ export class ManagedProcess extends EventEmitter {
     this.clusterPrimary.send({ type: 'restart-worker', workerId });
   }
 
-  async stop(opts?: { persistCache?: boolean }): Promise<void> {
+  /** `remove`: for good, so that a restart that arrives in the meantime has no effect. */
+  async stop(opts?: { persistCache?: boolean; remove?: boolean }): Promise<void> {
+    this.transition++;
+    this.stopRequested = true;
+    if (opts?.remove) this.removed = true;
+    await this.halt(opts);
+  }
+
+  /**
+   * Stop the process to start it again. Returns false if it must not be started,
+   * because a stop or another restart came in while it was stopping.
+   */
+  private async stopForRestart(): Promise<boolean> {
+    if (this.removed) return false;
+    const transition = ++this.transition;
+    this.stopRequested = false;
+    await this.halt();
+    if (transition !== this.transition) return false;
+    this.isShuttingDown = false;
+    return true;
+  }
+
+  private async halt(opts?: { persistCache?: boolean }): Promise<void> {
     this.isShuttingDown = true;
     this.clearForkLaunchTimer();
     this.clearAllLaunchTimers();
@@ -936,6 +1023,8 @@ export class ManagedProcess extends EventEmitter {
    * Immediately SIGKILL all child processes without waiting for graceful shutdown.
    */
   forceKill(): void {
+    this.transition++;
+    this.stopRequested = true;
     this.isShuttingDown = true;
     this.clearForkLaunchTimer();
     this.clearAllLaunchTimers();
@@ -1051,8 +1140,12 @@ export class ManagedProcess extends EventEmitter {
   }
 
   async restart(): Promise<void> {
-    await this.stop();
-    this.isShuttingDown = false;
+    if (!(await this.stopForRestart())) {
+      if (this.removed || this.stopRequested) {
+        throw new Error(`Process "${this.config.name}" was stopped during its restart`);
+      }
+      return; // The other restart starts it
+    }
     this.forkRestarts = 0;
     this.forkCrashes = 0;
     this.forkReady = false;
@@ -1085,6 +1178,8 @@ export class ManagedProcess extends EventEmitter {
    */
   async reload(update?: ReloadUpdate): Promise<boolean> {
     if (update) Object.assign(this.config, update);
+    // First cron jobs of a process that had none: the new workers get the secret
+    if (this.config.cron?.length) this.cronSecretValue ??= randomBytes(32).toString('hex');
 
     if (this.config.execMode === ExecMode.FORK) {
       // For fork mode, just restart
@@ -1099,6 +1194,7 @@ export class ManagedProcess extends EventEmitter {
     }
 
     this.isReloading = true;
+    this.portOutdated = true;
 
     // Compute a timeout that accommodates the worst-case reload duration:
     // - Success path: each worker waits up to LAUNCH_TIMEOUT to become ready + KILL_TIMEOUT to stop old
@@ -1106,7 +1202,10 @@ export class ManagedProcess extends EventEmitter {
     const retries = this.config.reloadRetries ?? 3;
     const perSlotSuccess = LAUNCH_TIMEOUT + this.config.killTimeout;
     const failurePath = (retries + 1) * LAUNCH_TIMEOUT + this.config.killTimeout;
-    const reloadTimeout = Math.max(this.config.workerCount * perSlotSuccess, failurePath) + 5000;
+    // The primary first finishes the restarts because of memory that are under way
+    const memoryRestarts = this.memoryRestartingWorkers.size > 0 ? perSlotSuccess : 0;
+    const reloadTimeout =
+      memoryRestarts + Math.max(this.config.workerCount * perSlotSuccess, failurePath) + 5000;
 
     return new Promise((resolve, reject) => {
       const finish = () => {
@@ -1297,7 +1396,9 @@ export class ManagedProcess extends EventEmitter {
   private noteListening(where: unknown): void {
     const { port, address } = (where ?? {}) as { port?: number; address?: null | string };
     if (!port) return;
-    this.detectedPort ??= port;
+    // The first one, if an app listens on several
+    if (this.portOutdated || this.detectedPort === undefined) this.detectedPort = port;
+    this.portOutdated = false;
     if (port === this.detectedPort) this.detectedAddress = address ?? undefined;
   }
 

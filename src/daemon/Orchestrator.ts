@@ -11,6 +11,7 @@ import type {
   SavedState,
   UpPayload,
 } from '../types/index.js';
+import { textEnv } from '../child-env.js';
 import { assertStickyHost } from '../cluster/sticky-host.js';
 import {
   DEFAULT_LOG_MAX_AGE,
@@ -34,6 +35,8 @@ export class Orchestrator extends EventEmitter {
   private processes = new Map<number, ManagedProcess>();
   private nameToId = new Map<string, number>();
   private nextProcessId = 0;
+  /** Names of processes that are not running yet, but about to. */
+  private starting = new Set<string>();
   private gracefulManager: GracefulManager;
   private stateStore: StateStore;
   private startedAt: number;
@@ -67,7 +70,7 @@ export class Orchestrator extends EventEmitter {
       execMode,
       watch: payload.watch || false,
       watchPaths: payload.watchPaths,
-      env: payload.env || {},
+      env: textEnv(payload.env ?? {}),
       nodeArgs: payload.nodeArgs || [],
       args: payload.args || [],
       killTimeout: payload.killTimeout || KILL_TIMEOUT,
@@ -111,14 +114,16 @@ export class Orchestrator extends EventEmitter {
     const { name } = config;
 
     // Check if process with same name exists
+    let replaced: ManagedProcess | undefined;
     if (this.nameToId.has(name)) {
       // Safe: .has() guard above guarantees a defined value
       const existingId = this.nameToId.get(name) as number;
       const existing = this.processes.get(existingId);
       // Allow re-using the name if the existing process is stopped
-      if (existing && !existing.isRunning()) {
+      if (existing && !existing.isRunning() && !this.starting.has(name)) {
         this.processes.delete(existingId);
         this.nameToId.delete(name);
+        replaced = existing;
       } else {
         throw new Error(`Process "${name}" already exists`);
       }
@@ -165,8 +170,11 @@ export class Orchestrator extends EventEmitter {
 
     this.processes.set(processId, container);
     this.nameToId.set(name, processId);
+    this.starting.add(name);
 
     try {
+      // Its file watcher and timers can still be active, and it may still be stopping
+      await replaced?.stop({ remove: true });
       await container.start();
     } catch (err) {
       // A crashed cluster primary would otherwise keep restarting unmanaged
@@ -174,9 +182,12 @@ export class Orchestrator extends EventEmitter {
       this.processes.delete(processId);
       this.nameToId.delete(name);
       throw err;
+    } finally {
+      this.starting.delete(name);
     }
 
     this.emit('process:start', { processName: name, processId });
+    this.emit('cron:change', { processName: name, cron: config.cron ?? [] });
 
     return container.getInfo();
   }
@@ -203,8 +214,14 @@ export class Orchestrator extends EventEmitter {
     const results: ProcessInfo[] = [];
 
     for (const container of containers) {
+      const { config, id: processId } = container;
       try {
+        // A process that was down has been reported as stopped already
+        if (container.isRunning()) {
+          this.emit('process:stop', { processName: config.name, processId });
+        }
         await container.restart();
+        this.emit('process:start', { processName: config.name, processId });
         results.push(container.getInfo());
       } catch (err) {
         console.error(
@@ -246,8 +263,9 @@ export class Orchestrator extends EventEmitter {
     const results: ProcessInfo[] = [];
 
     for (const container of containers) {
+      const wasRunning = container.isRunning();
       try {
-        await container.stop();
+        await container.stop({ remove: true });
       } catch (err) {
         console.error(
           `Failed to stop process "${container.config.name}" during delete:`,
@@ -258,6 +276,10 @@ export class Orchestrator extends EventEmitter {
 
       this.processes.delete(container.id);
       this.nameToId.delete(container.config.name);
+      if (wasRunning) {
+        this.emit('process:stop', { processName: container.config.name, processId: container.id });
+      }
+      this.emit('cron:change', { processName: container.config.name, cron: [] });
     }
 
     return results;
@@ -288,7 +310,24 @@ export class Orchestrator extends EventEmitter {
       configs = configs.map((c) => ({ ...c, env: {} }));
     }
     const store = options?.file ? new StateStore(options.file) : this.stateStore;
-    await store.save(configs, options?.mcpOptions);
+    await store.save(configs, options?.mcpOptions, options?.noEnv);
+  }
+
+  /**
+   * After a deploy: an existing default snapshot would start the new release with
+   * the settings of the old one. Saves it again the way it was saved before, with
+   * or without environment, and with its MCP section.
+   */
+  async refreshSnapshot(): Promise<boolean> {
+    if (!(await this.stateStore.exists())) return false;
+    const saved = await this.stateStore.loadFull();
+    const noEnv =
+      saved.noEnv ??
+      // Snapshots of older versions do not say how they were saved
+      (saved.processes.length > 0 &&
+        saved.processes.every((config) => Object.keys(config.env ?? {}).length === 0));
+    await this.snap({ noEnv, mcpOptions: saved.mcp });
+    return true;
   }
 
   async restoreFromMemory(configs: ProcessConfig[]): Promise<ProcessInfo[]> {
@@ -345,6 +384,18 @@ export class Orchestrator extends EventEmitter {
     return { processes, configs: state.processes, mcpState: state.mcp };
   }
 
+  /** The MCP server that ran when the default snapshot was saved. */
+  async getSavedMcp(): Promise<McpStartPayload | undefined> {
+    return (await this.stateStore.loadFull()).mcp;
+  }
+
+  /** Names of the processes that do not pass their health check. */
+  async findUnhealthy(): Promise<string[]> {
+    const containers = Array.from(this.processes.values());
+    const healthy = await Promise.all(containers.map((container) => container.isHealthy()));
+    return containers.filter((_, i) => !healthy[i]).map((container) => container.config.name);
+  }
+
   async shutdown(opts?: { persistCache?: boolean }): Promise<void> {
     // Stop all processes in parallel for faster shutdown
     await Promise.all(
@@ -397,7 +448,14 @@ export class Orchestrator extends EventEmitter {
 
     // Start new, reload unchanged, replace changed
     for (const config of configs) {
-      const mergedEnv = { ...config.env, ...env };
+      const existing = this.getProcessByName(config.name);
+      const mergedEnv: Record<string, string> = { ...config.env, ...env };
+      // Generated in start(), so it is not part of the target config. Open pages
+      // were built with it, whether the new release is a reload or a restart.
+      const actionsKey = existing?.config.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY;
+      if (actionsKey && (config.framework ?? detectFramework(config.cwd)) === 'nextjs') {
+        mergedEnv.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY ||= actionsKey;
+      }
       const payload: UpPayload = {
         script: config.script,
         name: config.name,
@@ -425,7 +483,6 @@ export class Orchestrator extends EventEmitter {
         framework: config.framework,
       };
 
-      const existing = this.getProcessByName(config.name);
       if (!existing) {
         // New process
         await this.start(payload);
@@ -454,22 +511,19 @@ export class Orchestrator extends EventEmitter {
   private async reloadInto(container: ManagedProcess, target: ProcessConfig): Promise<boolean> {
     const processName = container.config.name;
     const processId = container.id;
-    const env = { ...target.env };
-
-    // Generated in up(), so it is not part of the target config
-    const actionsKey = container.config.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY;
-    if (target.framework === 'nextjs' && actionsKey && !env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY) {
-      env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY = actionsKey;
-    }
 
     this.emit('reload:start', { processName, processId });
     try {
       const complete = await this.gracefulManager.reload(container, {
-        env,
+        env: target.env,
         cwd: target.cwd,
         framework: target.framework,
+        cron: target.cron,
       });
-      if (complete) this.emit('reload:complete', { processName, processId });
+      if (complete) {
+        this.emit('reload:complete', { processName, processId });
+        this.emit('cron:change', { processName, cron: target.cron ?? [] });
+      }
       return complete;
     } catch (err) {
       console.error(`Failed to reload process "${processName}":`, (err as Error).message);
@@ -528,9 +582,7 @@ export class Orchestrator extends EventEmitter {
       }
     }
 
-    // Deep-compare cron (array of objects, not simple primitives)
-    if (JSON.stringify(running.cron ?? []) !== JSON.stringify(target.cron ?? [])) return true;
-
+    // Not `cron`: the daemon runs the jobs, and a reload hands the secret to new workers
     return false;
   }
 

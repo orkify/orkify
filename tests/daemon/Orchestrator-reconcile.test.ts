@@ -168,82 +168,6 @@ describe('Orchestrator.reconcile', () => {
     }
   }, 15000);
 
-  it('detects cron config change', async () => {
-    const orkify = new Orchestrator();
-
-    try {
-      await orkify.up({
-        script: scriptPath,
-        name: 'api',
-        workers: 1,
-        cwd: tempDir,
-        cron: [{ schedule: '*/5 * * * *', path: '/api/cron/check' }],
-      });
-      await allAppsReady(orkify);
-
-      const result = await orkify.reconcile([
-        makeConfig('api', { cron: [{ schedule: '*/10 * * * *', path: '/api/cron/check' }] }),
-      ]);
-
-      expect(result.started).toEqual(['api']);
-    } finally {
-      await orkify.shutdown();
-    }
-  }, 15000);
-
-  it('treats identical cron as unchanged', async () => {
-    const orkify = new Orchestrator();
-
-    try {
-      const cron = [{ schedule: '*/5 * * * *', path: '/api/cron/check' }];
-      await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir, cron });
-      await allAppsReady(orkify);
-
-      const result = await orkify.reconcile([makeConfig('api', { cron })]);
-
-      expect(result.reloaded).toEqual(['api']);
-    } finally {
-      await orkify.shutdown();
-    }
-  }, 15000);
-
-  it('detects cron added where none existed', async () => {
-    const orkify = new Orchestrator();
-
-    try {
-      await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir });
-      await allAppsReady(orkify);
-
-      const result = await orkify.reconcile([
-        makeConfig('api', { cron: [{ schedule: '*/5 * * * *', path: '/health' }] }),
-      ]);
-
-      expect(result.started).toEqual(['api']);
-    } finally {
-      await orkify.shutdown();
-    }
-  }, 15000);
-
-  it('detects extra cron job added', async () => {
-    const orkify = new Orchestrator();
-
-    try {
-      const cron = [{ schedule: '*/5 * * * *', path: '/api/cron/check' }];
-      await orkify.up({ script: scriptPath, name: 'api', workers: 1, cwd: tempDir, cron });
-      await allAppsReady(orkify);
-
-      const result = await orkify.reconcile([
-        makeConfig('api', {
-          cron: [...cron, { schedule: '0 * * * *', path: '/api/cron/hourly' }],
-        }),
-      ]);
-
-      expect(result.started).toEqual(['api']);
-    } finally {
-      await orkify.shutdown();
-    }
-  }, 15000);
-
   // No child processes here: only which path is chosen and what is handed over
   describe('reload or restart', () => {
     beforeEach(() => {
@@ -354,6 +278,32 @@ describe('Orchestrator.reconcile', () => {
       await orkify.reconcile([config], { [KEY]: 'own' });
       expect(ManagedProcess.prototype.reload).toHaveBeenLastCalledWith(
         expect.objectContaining({ env: { [KEY]: 'own' } })
+      );
+    });
+
+    it('keeps the generated Server Actions key when a deploy has to restart the app', async () => {
+      const KEY = 'NEXT_SERVER_ACTIONS_ENCRYPTION_KEY';
+      const orkify = new Orchestrator();
+      await orkify.reconcile([minimal({ framework: 'nextjs' })]);
+      const generated = orkify.getProcessByName('api')?.config.env[KEY];
+      expect(generated).toMatch(/^[0-9a-f]{64}$/);
+
+      const changed = minimal({ framework: 'nextjs', port: 4000 });
+      expect((await orkify.reconcile([changed])).started).toEqual(['api']);
+      expect(orkify.getProcessByName('api')?.config.env[KEY]).toBe(generated);
+
+      const again = minimal({ framework: 'nextjs', port: 4001 });
+      expect((await orkify.reconcile([again], { [KEY]: 'own' })).started).toEqual(['api']);
+      expect(orkify.getProcessByName('api')?.config.env[KEY]).toBe('own');
+    });
+
+    it('treats an unquoted PORT in orkify.yml like the text a snapshot contains', async () => {
+      const text = minimal({ env: { PORT: '3000' } });
+      const unquoted = minimal({ env: { PORT: 3000, DEBUG: true, EMPTY: null } });
+      expect((await deployTwice(text, unquoted)).reloaded).toEqual(['api']);
+      expect((await deployTwice(unquoted, text)).reloaded).toEqual(['api']);
+      expect(ManagedProcess.prototype.reload).toHaveBeenCalledWith(
+        expect.objectContaining({ env: { PORT: '3000', DEBUG: 'true', EMPTY: '' } })
       );
     });
 
