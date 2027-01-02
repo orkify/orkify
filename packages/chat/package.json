@@ -1,6 +1,6 @@
 {
   "name": "@orkify/chat",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Embeddable support chat widget for orkify — powered by Discord",
   "keywords": [
     "chat-widget",
