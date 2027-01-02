@@ -1,3 +1,4 @@
+import type { AddressInfo } from 'node:net';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -12,34 +13,27 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { generateKeys, signArtifact } from '../../src/deploy/signing.js';
 import { createTarball } from '../../src/deploy/tarball.js';
+import { freePort } from './isolated-home.js';
 import { BIN, IS_WINDOWS } from './setup.js';
 import { eventually, httpGet, waitForPidDead } from './test-utils.js';
 
 const API_KEY = 'orkify_test_key';
+const KEYS = generateKeys('web');
 
 interface Artifact {
   id: string;
   version: number;
   data: Buffer;
-  build?: string;
+  signature?: string;
 }
 interface AppInfo {
   version: string;
   env: Record<string, string>;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const server = createNetServer().listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as AddressInfo;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 /**
@@ -60,7 +54,10 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
   let lastDeployed: boolean | undefined;
   let secrets: Record<string, string>;
   let failing: string[];
+  /** Seconds, in the orkify.yml of the next artifact. */
   let crashWindow: number;
+  /** Of the shell that commands are run from. */
+  let verifyKeys: string;
   // What it was asked
   let downloads: number[];
   let commandCount: number;
@@ -78,14 +75,17 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
     secrets = { APP_SECRET: 'from-dashboard' };
     failing = [];
     crashWindow = 1;
+    verifyKeys = KEYS.verifyKey;
     commandCount = 0;
     statuses = [];
     downloads = [];
 
     dashboard = createServer((req, res) => {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
+        const data = Buffer.concat(chunks);
+        const body = data.toString();
         const url = new URL(req.url ?? '/', apiHost);
         const path = url.pathname.replace('/api/v1', '');
         const send = (data: unknown, status = 200) => {
@@ -98,11 +98,9 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
           sizeBytes: a.data.length,
           sha256: createHash('sha256').update(a.data).digest('hex'),
           downloadUrl: `${apiHost}/download/${a.version}`,
-          deployConfig: {
-            install: `env > ${root}/install-${a.version}.txt`,
-            build: a.build,
-            crashWindow,
-          },
+          signature: a.signature ?? null,
+          // Must not count: the settings are in the signed orkify.yml
+          deployConfig: { install: 'exit 9', crashWindow: 0 },
         });
 
         if (failing.includes(path)) return send({ error: 'down for maintenance' }, 503);
@@ -138,6 +136,22 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
           if (asked === restoreArtifact.id) answer.downloadUrl = '';
           return send({ secrets, ...answer, lastDeployed });
         }
+        // `orkify deploy upload` in its three steps
+        if (path === '/deploy/upload') {
+          const { signature } = JSON.parse(body) as { signature?: string };
+          const version = artifacts.length + 1;
+          const id = `${version}${'0'.repeat(7)}-artifact`;
+          artifacts.push({ id, version, data: Buffer.alloc(0), signature });
+          const uploadUrl = `${apiHost}/storage/${version}`;
+          return send({ artifactId: id, version, uploadUrl, signed: signature !== undefined });
+        }
+        const stored = /^\/storage\/(\d+)$/.exec(path);
+        if (stored) {
+          artifacts[Number(stored[1]) - 1].data = data;
+          return send({});
+        }
+        if (/^\/deploy\/upload\/[^/]+\/confirm$/.test(path)) return send({ ok: true });
+
         const download = /^\/download\/(\d+)$/.exec(path);
         const artifact = artifacts.find((a) => a.version === Number(download?.[1]));
         if (!artifact) return send({ error: 'not found' }, 404);
@@ -168,6 +182,7 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
           HOME: home,
           ORKIFY_API_KEY: API_KEY,
           ORKIFY_API_HOST: apiHost,
+          ORKIFY_DEPLOY_VERIFY_KEYS: verifyKeys,
           ...extraEnv,
         },
       });
@@ -195,7 +210,7 @@ describe.skipIf(IS_WINDOWS)('Deploys from the dashboard', () => {
       `version: 1
 deploy:
   install: env > ${root}/install-${version}.txt
-  crashWindow: 1
+  crashWindow: ${crashWindow}
 ${Object.entries(settings)
   .map(([key, value]) => `  ${key}: ${JSON.stringify(value)}\n`)
   .join('')}processes:
@@ -214,8 +229,11 @@ ${Object.entries(settings)
   ): Promise<Artifact> {
     const tarPath = await pack(version, workerCount, settings);
     const id = `${version}${'0'.repeat(7)}-artifact`;
-    const artifact = { id, version, data: readFileSync(tarPath), build: settings.build };
+    const data = readFileSync(tarPath);
     rmSync(tarPath);
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    const signature = signArtifact(KEYS.signKey, { sha256, sizeBytes: data.length });
+    const artifact = { id, version, data, signature };
     artifacts.push(artifact);
     return artifact;
   }
@@ -395,6 +413,27 @@ ${Object.entries(settings)
     expect((await app()).version).toBe('v3');
   }, 60_000);
 
+  it('restore on a new host waits for a deploy when it may not run the last one', async () => {
+    restoreArtifact = await upload(1);
+    const unsigned = { ...restoreArtifact, signature: undefined };
+    lastDeployed = true;
+    const nothing = async (reason: string) => {
+      const { code, output } = await cli(['restore']);
+      expect(output).toContain('Nothing was restored');
+      expect(output).toContain(reason);
+      // systemd stops the daemon of a start that failed, and the dashboard needs it to deploy
+      expect(code).toBe(0);
+      expect(daemonPid()).toBeGreaterThan(0);
+    };
+    verifyKeys = '';
+    await nothing('this server has no key');
+    await cli(['kill']);
+    verifyKeys = KEYS.verifyKey;
+    restoreArtifact = unsigned;
+    await nothing('is not signed');
+    expect(downloads).toEqual([]);
+  }, 60_000);
+
   describe('while the dashboard is down', () => {
     beforeEach(() => {
       secrets = {};
@@ -462,7 +501,9 @@ ${Object.entries(settings)
     rmSync(await pack(5));
     failing = ['/deploy/upload'];
     writeFileSync(join(root, 'project-5', '.env.test'), 'A=1');
-    const { code, output } = await cli(['deploy', 'upload', join(root, 'project-5')]);
+    const { code, output } = await cli(['deploy', 'upload', join(root, 'project-5')], {
+      ORKIFY_DEPLOY_SIGNING_KEY: KEYS.signKey,
+    });
     expect(code).toBe(1);
     expect(output).toContain('Artifact upload failed: down for maintenance');
     expect(output).toContain('.env.test');
@@ -622,6 +663,165 @@ ${Object.entries(settings)
     await phase('success');
     expect((await app()).version).toBe('v2');
   }, 180_000);
+
+  it('a server runs only signed artifacts, and none at all without a key', async () => {
+    const created = await cli(['deploy', 'keygen', 'web']);
+    const setting = /ORKIFY_DEPLOY_VERIFY_KEYS=(\S+)/.exec(created.output)?.[1] ?? '';
+    const keyFile = join(home, '.orkify', 'signing-keys', 'web.key');
+    const publish = async (version: number, env = {}) => {
+      rmSync(await pack(version));
+      const result = await cli(['deploy', 'upload', join(root, `project-${version}`)], env);
+      expect(result.code, result.output).toBe(0);
+      const artifact = artifacts.at(-1);
+      if (artifact?.version !== version) throw new Error('unexpected version');
+      return { artifact, output: result.output };
+    };
+    const signing = { ORKIFY_DEPLOY_SIGNING_KEY: readFileSync(keyFile, 'utf-8') };
+    const signed = await publish(1, signing);
+    expect(signed.output).toContain('Signed as web (SHA256:');
+    const unsigned = { ...(await publish(2, signing)).artifact, signature: undefined };
+    // Signed, but the dashboard swapped the file
+    const { artifact: swapped } = await publish(3, signing);
+    swapped.data = unsigned.data;
+
+    writeFileSync(join(root, 'seed.mjs'), 'setInterval(() => {}, 1000);');
+    const seed = ['up', join(root, 'seed.mjs'), '-n', 'seed'];
+    // Nothing to check it with yet
+    verifyKeys = '';
+    await cli(seed);
+    for (const artifact of [signed.artifact, unsigned]) {
+      pending = artifact;
+      await phase('failed');
+      expect(statuses.at(-1)?.error).toContain('this server has no key');
+    }
+    expect(downloads).toEqual([]);
+    const upload = await cli(['deploy', 'upload', join(root, 'project-1')]);
+    expect(upload.code).toBe(1);
+    expect(upload.output).toContain('No signing key');
+    expect(artifacts).toHaveLength(3);
+
+    await cli(seed, { ORKIFY_DEPLOY_VERIFY_KEYS: setting });
+    pending = signed.artifact;
+    await phase('success');
+    const fingerprint = /SHA256:\S+(?=\))/.exec(signed.output)?.[0];
+    expect(statuses.at(-1)).toMatchObject({ verifiedKey: fingerprint });
+    const { version, env } = await app();
+    expect(version).toBe('v1');
+    expect(JSON.stringify(env)).not.toContain('orkify-verify');
+
+    const refused = async (artifact: Artifact, reason: string) => {
+      pending = artifact;
+      await phase('failed');
+      expect(statuses.at(-1)?.error).toContain(reason);
+      expect((await app()).version).toBe('v1');
+    };
+    await refused(unsigned, 'is not signed');
+    await refused(swapped, 'SHA-256 mismatch');
+    expect(existsSync(join(root, 'install-2.txt'))).toBe(false);
+    expect(existsSync(join(root, 'install-3.txt'))).toBe(false);
+  }, 150_000);
+
+  it('a server keeps its key, whichever way its next daemon starts', async () => {
+    const signed = await upload(1);
+    const next = await upload(2);
+    const unsigned = { ...next, signature: undefined };
+    restoreArtifact = signed;
+    lastDeployed = true;
+    const first = await cli(['restore']);
+    verifyKeys = '';
+    expect(first.output).toContain('Deployed version 1 from remote');
+    const refused = async () => {
+      pending = unsigned;
+      await phase('failed');
+      expect(statuses.at(-1)?.error).toContain('is not signed');
+      expect((await app()).version).toBe('v1');
+    };
+
+    // From here on from a shell that does not have the setting
+    await cli(['daemon-reload']);
+    await refused();
+    const pid = daemonPid();
+    process.kill(pid, 'SIGUSR2');
+    await eventually(() => expect(daemonPid()).not.toBe(pid), 30_000);
+    await refused();
+    // Also not one with another setting: only the command of the service changes the keys
+    await reboot();
+    const off = await cli(['list'], { ORKIFY_DEPLOY_VERIFY_KEYS: 'off' });
+    expect(off.output).toContain('is not applied');
+    expect((await cli(['restore'])).output).toContain('Restored v1 from local deploy');
+    await refused();
+
+    // A new server asks for its last deploy, and gets something else
+    await reboot();
+    rmSync(join(home, '.orkify', 'deploys'), { recursive: true });
+    rmSync(join(home, '.orkify', 'snapshot.yml'), { force: true });
+    lastDeployed = true;
+    restoreArtifact = unsigned;
+    expect((await cli(['restore'])).output).toContain('is not signed');
+    restoreArtifact = signed;
+    expect((await cli(['restore'])).output).toContain('Deployed version 1 from remote');
+    expect((await app()).version).toBe('v1');
+    expect(existsSync(join(root, 'install-2.txt'))).toBe(false);
+
+    const killed = await cli(['kill'], { ORKIFY_DEPLOY_VERIFY_KEYS: 'off' });
+    expect(killed.output).not.toContain('is not applied');
+    const restored = await cli(['restore'], { ORKIFY_DEPLOY_VERIFY_KEYS: 'off' });
+    expect(restored.output).toContain('replaces the keys that orkify had until now: web');
+    // That is no key, so it opens nothing
+    for (const artifact of [unsigned, next]) {
+      pending = artifact;
+      await phase('failed');
+      expect(statuses.at(-1)?.error).toContain('ORKIFY_DEPLOY_VERIFY_KEYS');
+    }
+    await cli(['kill']);
+    await cli(['restore'], { ORKIFY_DEPLOY_VERIFY_KEYS: KEYS.verifyKey });
+    pending = next;
+    await phase('success');
+    expect((await app()).version).toBe('v2');
+  }, 180_000);
+
+  it('a rollback does not wait until the release before was watched to its end', async () => {
+    await install(1);
+    crashWindow = 600;
+    pending = await upload(2);
+    await phase('monitoring');
+    expect((await app()).version).toBe('v2');
+    const from = Date.now();
+    pending = artifacts[0];
+    await phase('success');
+    expect(Date.now() - from).toBeLessThan(60_000);
+    expect((await app()).version).toBe('v1');
+  }, 120_000);
+
+  it('refuses unsigned artifacts with `orkify run` as well', async () => {
+    const unsigned = { ...(await upload(1)), signature: undefined };
+    const signed = await upload(2);
+
+    writeFileSync(join(root, 'seed.mjs'), 'setInterval(() => {}, 1000);');
+    const child = spawn(process.execPath, [BIN, 'run', join(root, 'seed.mjs'), '-n', 'seed'], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        ORKIFY_API_KEY: API_KEY,
+        ORKIFY_API_HOST: apiHost,
+        ORKIFY_DEPLOY_VERIFY_KEYS: KEYS.verifyKey,
+      },
+      stdio: 'ignore',
+    });
+    try {
+      pending = unsigned;
+      await phase('failed');
+      expect(statuses.at(-1)?.error).toContain('is not signed');
+      pending = signed;
+      await phase('success');
+      expect((await app()).version).toBe('v2');
+      expect(existsSync(join(root, 'install-1.txt'))).toBe(false);
+    } finally {
+      const ended = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await ended;
+    }
+  }, 120_000);
 
   it('a value that no program can start with fails the deploy, and the old release stays', async () => {
     await install(1);

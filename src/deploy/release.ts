@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { DEPLOY_META_FILE, LAST_DEPLOYED_FILE } from '../constants.js';
 import { PRIVATE_FILE_MODE } from '../private-files.js';
 import { getOrkifyConfig } from './config.js';
@@ -111,7 +111,8 @@ export function isCurrentRelease(deploysDir: string, releaseDir: string): boolea
 
 export function readCurrentLink(linkPath: string): null | string {
   try {
-    return readlinkSync(linkPath);
+    // Windows adds a backslash to the end, and the path is compared with others
+    return resolve(readlinkSync(linkPath));
   } catch {
     return null; // Missing, or not a symlink
   }

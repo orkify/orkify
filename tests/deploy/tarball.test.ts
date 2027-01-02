@@ -375,6 +375,62 @@ describe('tarball', () => {
         return { excluded: excluded.sort(), packed, tarPath };
       }
 
+      it('leaves out a private key for signed deploys', async () => {
+        const { generateKeys } = await import('../../src/deploy/signing.js');
+        const { signKey, verifyKey } = generateKeys('web');
+        const { excluded, packed } = await packFiles({ 'web.key': signKey, 'pub.key': verifyKey });
+        expect(excluded).toEqual(['web.key']);
+        expect(packed).toContain('pub.key');
+      });
+
+      it('packs no private key for signed deploys, whatever its file is called', async () => {
+        const { generateKeys } = await import('../../src/deploy/signing.js');
+        const { signKey } = generateKeys('web');
+        const [, , secret] = signKey.split(':');
+        for (const [name, content] of [
+          ['signing-key', signKey],
+          ['certs/key.txt', `orkify-sign: is a prefix\nKEY="${signKey}"\n`],
+          ['.env.ci', signKey],
+        ]) {
+          const error = await packFiles({ [name]: content }, ['.env.ci']).catch((err) => err);
+          expect(error, name).toBeInstanceOf(Error);
+          expect(error.message).toContain(name);
+          expect(error.message).toContain('private key for signed deploys');
+          expect(error.message).not.toContain(secret);
+          rmSync(join(tempDir, 'app', name));
+        }
+        // Nor one in a package that is packed along
+        mkdirSync(join(tempDir, 'lib'));
+        writeFileSync(join(tempDir, 'lib', 'key'), signKey);
+        const dependencies = { lib: 'file:../lib' };
+        const packing = packFiles({ 'package.json': JSON.stringify({ dependencies }) });
+        await expect(packing).rejects.toThrow('lib/key');
+        // package.json was rewritten then, which is another way into the artifact
+        rmSync(join(tempDir, 'lib', 'key'));
+        const withKey = JSON.stringify({ dependencies, config: { key: signKey } });
+        await expect(packFiles({ 'package.json': withKey })).rejects.toThrow('package.json');
+        const lock = JSON.stringify({ packages: {}, key: signKey });
+        const files = { 'package.json': JSON.stringify({ dependencies }) };
+        const locked = packFiles({ ...files, 'package-lock.json': lock });
+        await expect(locked).rejects.toThrow('package-lock.json');
+      });
+
+      it('leaves no half-written artifact behind', async () => {
+        const { generateKeys } = await import('../../src/deploy/signing.js');
+        const { ORKIFY_HOME } = await import('../../src/constants.js');
+        const dir = join(ORKIFY_HOME, 'tmp');
+        const { tarPath } = await packFiles({ 'a.js': 'x' });
+        rmSync(tarPath);
+        const before = readdirSync(dir);
+        await expect(packFiles({ 'z-key': generateKeys('web').signKey })).rejects.toThrow('z-key');
+        expect(readdirSync(dir)).toEqual(before);
+      });
+
+      it('packs text about such keys', async () => {
+        const text = 'orkify-sign:<name>:... or orkify-sign:web:short, orkify-sign:';
+        expect((await packFiles({ 'README.md': text })).packed).toContain('README.md');
+      });
+
       it('leaves them out and reports each one', async () => {
         const names = [
           '.env',

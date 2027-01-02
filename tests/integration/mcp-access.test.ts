@@ -11,12 +11,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { request } from 'node:http';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { MCP_TOKEN_PREFIX } from '../../src/constants.js';
+import { freePort } from './isolated-home.js';
 import { BIN, EXAMPLES } from './setup.js';
 import { eventually, orkifyWithEnv } from './test-utils.js';
 
@@ -54,16 +54,6 @@ let home: string;
 let env: Record<string, string>;
 let port: number;
 let configPath: string;
-
-function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const server = createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      server.close(() => resolve(typeof address === 'object' && address ? address.port : 0));
-    });
-  });
-}
 
 /** One HTTP request. `fetch` does not allow setting the Host header. */
 function send(

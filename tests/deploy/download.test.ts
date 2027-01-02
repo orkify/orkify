@@ -4,7 +4,6 @@ import { createServer, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DeployCommand } from '../../src/types/index.js';
 
 const MB = 1024 * 1024;
 
@@ -14,7 +13,7 @@ vi.mock('../../src/constants.js', async (importOriginal) => ({
   DEPLOY_DOWNLOAD_STALL_TIMEOUT: 300,
   DEPLOY_DOWNLOAD_TIMEOUT: 1500,
 }));
-const { DeployExecutor } = await import('../../src/deploy/DeployExecutor.js');
+const { downloadArtifact } = await import('../../src/deploy/download.js');
 
 describe('artifact download', () => {
   let dir: string;
@@ -38,16 +37,10 @@ describe('artifact download', () => {
   });
 
   function download(sizeBytes: unknown): Promise<void> {
-    const executor = new DeployExecutor(
-      { apiKey: '', apiHost: '' },
-      null as never,
-      null as never,
-      { sizeBytes } as DeployCommand
-    );
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-    return (executor as unknown as { download(url: string, path: string): Promise<void> }).download(
-      url,
-      file
+    return downloadArtifact(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+      file,
+      sizeBytes
     );
   }
 

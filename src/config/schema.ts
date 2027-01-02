@@ -81,6 +81,7 @@ const deployCommandSchema = z
     sha256: z.union([z.literal(''), z.string().regex(/^[0-9a-f]{64}$/i)]),
     sizeBytes: z.number().int().nonnegative(),
     downloadUrl: z.union([z.literal(''), z.url({ protocol: /^https?$/ })]),
+    signature: z.string().max(2048).nullish(),
   })
   .refine((command) => command.sha256 !== '' || command.downloadUrl === '', { path: ['sha256'] });
 

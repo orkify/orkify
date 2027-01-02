@@ -8,6 +8,8 @@ const DAEMON_ONLY = [
   'ORKIFY_CRASH_RECOVERY',
   'ORKIFY_REMOTE_DEPLOYS',
   'ORKIFY_ALLOW_SECRET_ENV',
+  'ORKIFY_DEPLOY_VERIFY_KEYS',
+  'ORKIFY_DEPLOY_SIGNING_KEY',
 ];
 
 /** YAML reads an unquoted `PORT: 3000` as a number, but the environment only has text. */

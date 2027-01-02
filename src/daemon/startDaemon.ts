@@ -51,6 +51,7 @@ import {
   turnRemoteDeploysOff,
 } from '../deploy/remote-deploys.js';
 import { withoutBlockedEnv } from '../deploy/secret-env.js';
+import { adoptVerifyKeys, applyVerifyKeys, reportMissingKeys } from '../deploy/verify-keys.js';
 import { type ClientConnection, DaemonServer } from '../ipc/DaemonServer.js';
 import { createResponse } from '../ipc/protocol.js';
 import { maxShutdownTime } from '../ipc/shutdown-time.js';
@@ -210,6 +211,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
 
   // Before anything that listens to the dashboard
   applyRemoteDeploys();
+  applyVerifyKeys();
 
   const orchestrator = new Orchestrator();
   const cronScheduler = new CronScheduler(orchestrator);
@@ -460,6 +462,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
         downloadToken: '',
         downloadUrl: p.downloadUrl,
         deployConfig: p.deployConfig as DeploySettings,
+        signature: p.signature,
       };
       const problem = remoteDeploysOff() ? REMOTE_DEPLOYS_OFF : deployCommandProblem(cmd);
       if (problem) {
@@ -532,6 +535,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     if (payload.allowSecretEnv !== undefined) {
       process.env.ORKIFY_ALLOW_SECRET_ENV = payload.allowSecretEnv;
     }
+    adoptVerifyKeys(payload.deployVerifyKeys);
 
     if (telemetry) {
       // Already configured — nothing to do
@@ -560,6 +564,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
     process.env.ORKIFY_API_HOST = payload.apiHost;
 
     console.log(`Telemetry configured at runtime → ${payload.apiHost}`);
+    reportMissingKeys();
     const warning = plainHttpWarning(payload.apiHost);
     if (warning) console.warn(warning);
     return createResponse(request.id, true, { configured: true });
@@ -611,6 +616,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonCo
       'ORKIFY_SOURCE_CONTEXT',
       'ORKIFY_REMOTE_DEPLOYS',
       'ORKIFY_ALLOW_SECRET_ENV',
+      'ORKIFY_DEPLOY_VERIFY_KEYS',
     ]) {
       const value = process.env[name];
       if (value) env[name] = value;

@@ -63,6 +63,10 @@ describe('names of dashboard secrets that would run code', () => {
     'RUBYOPT',
     'JAVA_TOOL_OPTIONS',
     'ORKIFY_ARGS',
+    'ORKIFY_REMOTE_DEPLOYS',
+    'ORKIFY_ALLOW_SECRET_ENV',
+    'ORKIFY_DEPLOY_VERIFY_KEYS',
+    'ORKIFY_DEPLOY_SIGNING_KEY',
     'ORKIFY_CLUSTER_MODE',
     'ORKIFY_STICKY_PORT',
     'NODE_CHANNEL_FD',
@@ -84,6 +88,7 @@ describe('names of dashboard secrets that would run code', () => {
 
   it.each([
     'DATABASE_URL',
+    'ORKIFY_DEPLOY_NOTES',
     'STRIPE_SECRET_KEY',
     'NEXT_PRIVATE_DATABASE_URL',
     'NODE_ENV',
@@ -239,4 +244,22 @@ describe('withoutBlockedEnv', () => {
     expect(withoutBlockedEnv(undefined)).toEqual({ secrets: {} });
     expect(warn).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  'ORKIFY_DEPLOY_SIGNING_KEY',
+  'orkify_deploy_verify_keys',
+  'ORKIFY_REMOTE_DEPLOYS',
+  'ORKIFY_ALLOW_SECRET_ENV',
+])('%s is a setting of orkify, which no server can allow as a secret', (name) => {
+  vi.stubEnv('ORKIFY_ALLOW_SECRET_ENV', name);
+  let message = '';
+  try {
+    refuseBlockedEnv({ [name]: 'x' });
+  } catch (err) {
+    message = (err as Error).message;
+  }
+  vi.unstubAllEnvs();
+  expect(message).toContain('settings of orkify');
+  expect(message).not.toContain('add their names');
 });

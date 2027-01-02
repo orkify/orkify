@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Orchestrator } from '../../src/daemon/Orchestrator.js';
-import type { ProcessInfo, TelemetryPayload } from '../../src/types/index.js';
+import type { DeployStatus, ProcessInfo, TelemetryPayload } from '../../src/types/index.js';
 import { ConfigStore } from '../../src/config/ConfigStore.js';
 import { TELEMETRY_MAX_BATCH_SIZE } from '../../src/constants.js';
 import { TelemetryReporter } from '../../src/telemetry/TelemetryReporter.js';
@@ -173,6 +173,22 @@ it('sends the last status of a deploy although the batch is rejected', async () 
   reporter.setDeployStatus({ deployId: 'd', targetId: 't', phase: 'success' });
   await ticks(4);
   expect(accepted.filter((p) => p.deployStatus?.phase === 'success')).toHaveLength(1);
+});
+
+it('sends the latest status of every deploy after an outage', async () => {
+  respond = () => 503;
+  const status = (id: string, phase: DeployStatus['phase']) =>
+    reporter.setDeployStatus({ deployId: id, targetId: id, phase });
+  status('a', 'monitoring');
+  await ticks(4);
+  status('a', 'failed');
+  status('b', 'success');
+  await ticks(4);
+  respond = () => 200;
+  accepted.length = 0;
+  await ticks(6);
+  const sent = accepted.flatMap(({ deployStatus: s }) => (s ? [`${s.deployId}:${s.phase}`] : []));
+  expect(sent.sort()).toEqual(['a:failed', 'b:success']);
 });
 
 it.each([500, 503, 'connection refused'])(

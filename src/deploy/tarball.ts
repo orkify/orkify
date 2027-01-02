@@ -13,8 +13,9 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { pack } from 'tar-stream';
+import { type Header, pack } from 'tar-stream';
 import { ORKIFY_HOME } from '../constants.js';
+import { containsSignKey } from './signing.js';
 
 // Always exclude these patterns
 const ALWAYS_EXCLUDE = ['node_modules', '.git', '.gitignore', '.orkify'];
@@ -57,6 +58,7 @@ function isCredentialFile(absPath: string, relPath: string): boolean {
   }
   if (!/\.(key|pem)$/i.test(name)) return false;
   const content = readFileSync(absPath);
+  if (containsSignKey(content)) return true;
   // 0x30 starts a binary (DER) key
   return content.includes('PRIVATE KEY-----') || (/\.key$/i.test(name) && content[0] === 0x30);
 }
@@ -324,6 +326,21 @@ export async function createTarball(projectDir: string, options?: TarballOptions
 
   const done = pipeline(p, gzip, output);
 
+  /** Everything goes through here: whoever gets the artifact must not be able to sign one. */
+  const add = (
+    header: Partial<Header> & Pick<Header, 'name'>,
+    content: Buffer,
+    source = header.name
+  ) => {
+    if (containsSignKey(content)) {
+      throw new Error(
+        `${source} contains a private key for signed deploys, which must not leave this computer. ` +
+          'Move it out of the project, or add the file to .gitignore'
+      );
+    }
+    p.entry({ ...header, size: content.length }, content);
+  };
+
   try {
     for (const file of files) {
       const rel = relative(projectDir, file).split(sep).join('/');
@@ -336,21 +353,16 @@ export async function createTarball(projectDir: string, options?: TarballOptions
         continue;
 
       const stat = statSync(file);
-      p.entry(
-        { name: rel, size: stat.size, mode: stat.mode, mtime: stat.mtime },
-        readFileSync(file)
-      );
+      add({ name: rel, mode: stat.mode, mtime: stat.mtime }, readFileSync(file));
     }
 
     if (bundle) {
       // Add rewritten package.json
-      const content = Buffer.from(bundle.rewrittenPkg);
-      p.entry({ name: 'package.json', size: content.length }, content);
+      add({ name: 'package.json' }, Buffer.from(bundle.rewrittenPkg));
 
       // Add rewritten package-lock.json
       if (bundle.rewrittenLock) {
-        const lockContent = Buffer.from(bundle.rewrittenLock);
-        p.entry({ name: 'package-lock.json', size: lockContent.length }, lockContent);
+        add({ name: 'package-lock.json' }, Buffer.from(bundle.rewrittenLock));
       }
 
       // Add bundled file: dep contents
@@ -358,15 +370,8 @@ export async function createTarball(projectDir: string, options?: TarballOptions
         for (const file of dep.files) {
           const rel = relative(dep.dir, file).split(sep).join('/');
           const stat = statSync(file);
-          p.entry(
-            {
-              name: `.file-deps/${name}/${rel}`,
-              size: stat.size,
-              mode: stat.mode,
-              mtime: stat.mtime,
-            },
-            readFileSync(file)
-          );
+          const target = `.file-deps/${name}/${rel}`;
+          add({ name: target, mode: stat.mode, mtime: stat.mtime }, readFileSync(file), file);
         }
       }
     }

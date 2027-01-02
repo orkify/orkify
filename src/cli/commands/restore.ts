@@ -143,7 +143,17 @@ async function restoreEmptyHost(apiKey: string): Promise<boolean> {
     );
     return false;
   }
-  await installRelease(payload);
+  try {
+    await installRelease(payload);
+  } catch (err) {
+    // No exit code 1, see below: the daemon has to stay for the next deploy
+    console.error(
+      chalk.yellow(
+        `⚠ Nothing was restored: ${printableMessage((err as Error).message)}. ` +
+          'Deploy to this server from the dashboard once that is solved'
+      )
+    );
+  }
   return true;
 }
 
@@ -152,6 +162,7 @@ export const restoreCommand = new Command('restore')
   .argument('[file]', 'Path to snapshot file (default: ~/.orkify/snapshot.yml)')
   .option('--no-remote', 'Skip remote deploy restore and force local snapshot restore')
   .action(async (file: string | undefined, opts: { remote: boolean }) => {
+    daemonClient.allowKeyChange();
     try {
       let apiKey = opts.remote ? process.env.ORKIFY_API_KEY : undefined;
       const { artifactId, release } = findLastDeployed(ORKIFY_DEPLOYS_DIR);
@@ -198,7 +209,7 @@ export const restoreCommand = new Command('restore')
         if (results.length === 0) {
           if (apiKey && !file && !(await hasRunningProcesses())) {
             if (release?.meta.hasSecrets === false) return await startRelease(release, {});
-            // No exit code 1 for these two: the daemon is up and reachable from the
+            // No exit code 1 for these: the daemon is up and reachable from the
             // dashboard. Under systemd a failed start would stop it, and with it
             // the way to deploy again without logging in to the server.
             if (release) {

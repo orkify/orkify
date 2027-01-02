@@ -47,9 +47,12 @@ export class SuspectBatches {
     for (const kind of KINDS) {
       const added: unknown[] = items[kind] ?? [];
       if (added.length === 0) continue;
-      this.append(kind, added);
-      // Only the latest status of a deploy matters
-      dropped += this.cap(kind, kind === 'deployStatus' ? 1 : MAX_ITEMS);
+      if (kind === 'deployStatus') {
+        this.addStatuses(added as DeployStatus[]);
+      } else {
+        this.append(kind, added);
+      }
+      dropped += this.cap(kind, MAX_ITEMS);
     }
     return dropped;
   }
@@ -92,6 +95,18 @@ export class SuspectBatches {
     const retryAt = now + RETRY_DELAY * attempts;
     this.batches.push({ ...batch, refused: true, attempts, retryAt });
     return 0;
+  }
+
+  /** One per batch, as a payload has room for one. Only the latest of each target matters. */
+  private addStatuses(statuses: DeployStatus[]): void {
+    for (const status of statuses) {
+      const isSame = ({ kind, items }: Suspect) =>
+        kind === 'deployStatus' && (items[0] as DeployStatus).targetId === status.targetId;
+      this.batches = this.batches.filter((batch) => !isSame(batch));
+      const bytes = Buffer.byteLength(JSON.stringify(status));
+      const fresh = { refused: false, attempts: 0, retryAt: 0 };
+      this.batches.push({ kind: 'deployStatus', items: [status], bytes, ...fresh });
+    }
   }
 
   private append(kind: Kind, items: unknown[]): void {

@@ -9,6 +9,8 @@ describe('childEnv', () => {
       ORKIFY_CRASH_RECOVERY: '{}',
       ORKIFY_REMOTE_DEPLOYS: 'off',
       ORKIFY_ALLOW_SECRET_ENV: 'NODE_OPTIONS',
+      ORKIFY_DEPLOY_VERIFY_KEYS: 'x',
+      ORKIFY_DEPLOY_SIGNING_KEY: 'x',
       ORKIFY_AGENT_NAME: 'agent',
       DB_URL: 'postgres://',
     };

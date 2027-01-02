@@ -9,6 +9,7 @@ export const killCommand = new Command('kill')
   .option('-f, --force', 'Skip graceful shutdown and SIGKILL all processes immediately')
   .action(async (opts: { force?: boolean }) => {
     try {
+      daemonClient.expectStop();
       await stopDaemon(daemonClient, opts.force === true);
       console.log(chalk.yellow('⏹ ORKIFY daemon killed'));
     } catch (err) {

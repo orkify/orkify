@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Orchestrator } from '../../src/daemon/Orchestrator.js';
-import type { ProcessInfo, SourceContextFrame } from '../../src/types/index.js';
+import type { DeployStatus, ProcessInfo, SourceContextFrame } from '../../src/types/index.js';
 
 vi.mock('../../src/probe/resolve-sourcemaps.js', () => ({
   resolveSourceMaps: vi
@@ -1045,6 +1045,63 @@ describe('TelemetryReporter', () => {
 
       const body2 = JSON.parse(fetchSpy.mock.calls[1][1].body);
       expect(body2.deployStatus).toBeUndefined();
+    });
+
+    const status = (id: string, phase: DeployStatus['phase']) =>
+      reporter.setDeployStatus({ deployId: id, targetId: id, phase, buildLog: '' });
+    const reported = async (flushes: number) => {
+      const from = fetchSpy.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000 * flushes);
+      return fetchSpy.mock.calls.slice(from).map(([, { body }]) => {
+        const { deployStatus } = JSON.parse(body);
+        return deployStatus && `${deployStatus.deployId}:${deployStatus.phase}`;
+      });
+    };
+
+    it('reports the results of all deploys, also if they end at the same time', async () => {
+      reporter.start();
+      status('a', 'monitoring');
+      status('b', 'installing');
+      status('a', 'failed');
+      status('b', 'reloading');
+      status('c', 'success');
+      // Results first. Nobody has to wait for them.
+      expect((await reported(4)).filter(Boolean)).toEqual([
+        'a:failed',
+        'c:success',
+        'b:reloading',
+        'b:reloading',
+      ]);
+      status('b', 'success');
+      expect((await reported(3)).filter(Boolean)).toEqual(['b:success']);
+    });
+
+    it('reports deploys that run at the same time in turns', async () => {
+      reporter.start();
+      status('a', 'installing');
+      status('b', 'installing');
+      const all = await reported(4);
+      expect(all).toEqual(['a:installing', 'b:installing', 'a:installing', 'b:installing']);
+    });
+
+    it('does not put a status that did not arrive in the place of a newer one', async () => {
+      reporter.start();
+      status('a', 'success');
+      fetchSpy.mockImplementationOnce(async () => {
+        status('a', 'failed');
+        throw new Error('offline');
+      });
+      expect((await reported(3)).filter(Boolean)).toEqual(['a:success', 'a:failed']);
+    });
+
+    it('reports a result again that did not arrive, unless there is a newer status', async () => {
+      reporter.start();
+      status('a', 'success');
+      status('b', 'success');
+      fetchSpy.mockRejectedValueOnce(new Error('offline'));
+      const all = (await reported(4)).filter(Boolean);
+      expect(all[0]).toBe('a:success');
+      expect(all.slice(1).sort()).toEqual(['a:success', 'b:success']);
     });
   });
 

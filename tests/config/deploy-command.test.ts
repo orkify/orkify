@@ -18,6 +18,8 @@ describe('deployCommandProblem', () => {
   it.each([
     ['the dashboard', {}],
     ['a newer dashboard', { future: 1 }],
+    ['a dashboard that knows signatures', { signature: 'note.signature' }],
+    ['the same, for an unsigned artifact', { signature: null }],
     ['a restore', { deployId: 'restore-12', targetId: 'restore', downloadToken: '' }],
     [
       'deploy local',
@@ -58,6 +60,7 @@ describe('deployCommandProblem', () => {
     ['version', [0, -1, 1.5, 2 ** 53, Infinity, NaN, '1', '../1', null, undefined]],
     ['sha256', ['', 'abc', 'g'.repeat(64), 'a'.repeat(65), `${'a'.repeat(64)}\n`, null, undefined]],
     ['sizeBytes', [-1, 1.5, '1', null, undefined]],
+    ['signature', [1, {}, 'a'.repeat(2049)]],
     ['downloadUrl', ['file:///etc/passwd', 'ftp://a/b', '/x', 'x', 1, null, undefined]],
   ])('refuses a wrong %s', (field, values) => {
     for (const value of values) {

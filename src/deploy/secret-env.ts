@@ -57,6 +57,9 @@ const isEnvironFile = (value: string) =>
 // one would set another variable than the one that was checked
 const VALID_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** What a server accepts from the dashboard, or a CI key. Never for the dashboard to know or set. */
+const OWN_SETTINGS =
+  /^ORKIFY_(?:REMOTE_DEPLOYS|ALLOW_SECRET_ENV|DEPLOY_VERIFY_KEYS|DEPLOY_SIGNING_KEY)$/i;
 /** Linux starts no program with a longer variable, or with far more than this in total. */
 const MAX_VARIABLE = 128 * 1024 - 1;
 const MAX_TOTAL = 1024 * 1024;
@@ -85,8 +88,9 @@ export function blockedSecretEnv(secrets: Record<string, string>): string[] {
   );
   return Object.keys(secrets).filter(
     (name) =>
-      (BLOCKED.test(name) || isEnvironFile(String(secrets[name]))) &&
-      !allowed.has(name.toUpperCase())
+      OWN_SETTINGS.test(name) ||
+      ((BLOCKED.test(name) || isEnvironFile(String(secrets[name]))) &&
+        !allowed.has(name.toUpperCase()))
   );
 }
 
@@ -100,9 +104,16 @@ function findProblems(secrets: Record<string, string>): { names: string[]; reaso
       `These project secrets cannot be used as environment variables: ${quote(unusable)}`
     );
   }
-  if (blocked.length > 0) {
+  const own = blocked.filter((name) => OWN_SETTINGS.test(name));
+  if (own.length > 0) {
     reasons.push(
-      `These project secrets can change how programs run and are blocked: ${quote(blocked)}. ` +
+      `These are settings of orkify and no project secrets: ${quote(own)}. Remove them from the dashboard`
+    );
+  }
+  const others = blocked.filter((name) => !own.includes(name));
+  if (others.length > 0) {
+    reasons.push(
+      `These project secrets can change how programs run and are blocked: ${quote(others)}. ` +
         `Remove them from the dashboard, or add their names to ORKIFY_ALLOW_SECRET_ENV on the server`
     );
   }

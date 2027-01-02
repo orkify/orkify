@@ -70,6 +70,8 @@ function withoutSourceLines(frames: null | SourceContextFrame[]): null | SourceC
   });
 }
 
+const FINAL_PHASES: Array<DeployStatus['phase']> = ['success', 'failed', 'rolled_back'];
+
 /** The parts of a payload the server can refuse. */
 function batchOf(payload: TelemetryPayload): SuspectItems {
   const { events, metrics, errors, logs, alerts = [], deployStatus } = payload;
@@ -99,7 +101,8 @@ export class TelemetryReporter extends EventEmitter {
   /** Whether errors are sent with the source lines around each frame. */
   private sendSourceLines: boolean;
   private hostInfo: TelemetryHostInfo;
-  private _deployStatus: DeployStatus | null = null;
+  /** The latest status of each deploy that is not reported to its end, by target. */
+  private deployStatuses = new Map<string, DeployStatus>();
   private configStore: ConfigStore | null;
   private alertEvaluator: AlertEvaluator | null;
   private mcpCapable = false;
@@ -374,8 +377,20 @@ export class TelemetryReporter extends EventEmitter {
     this.pushEvent(type, processName, fields);
   }
 
-  setDeployStatus(status: DeployStatus | null): void {
-    this._deployStatus = status;
+  setDeployStatus(status: DeployStatus): void {
+    this.deployStatuses.set(status.targetId, status);
+  }
+
+  /** One fits into a payload. Results go first, as each is sent only once. */
+  private takeDeployStatus(): DeployStatus | undefined {
+    const statuses = [...this.deployStatuses.values()];
+    const result = statuses.find(({ phase }) => FINAL_PHASES.includes(phase));
+    const status = result ?? statuses.at(0);
+    if (!status) return undefined;
+    this.deployStatuses.delete(status.targetId);
+    // To the end, so that the others get their turn
+    if (!result) this.deployStatuses.set(status.targetId, status);
+    return status;
   }
 
   setMcpCapable(v: boolean): void {
@@ -460,6 +475,7 @@ export class TelemetryReporter extends EventEmitter {
       errorsToSend.length === 0 &&
       logsToSend.length === 0 &&
       alertsToSend.length === 0 &&
+      this.deployStatuses.size === 0 &&
       this.suspects.size === 0
     ) {
       return;
@@ -478,14 +494,8 @@ export class TelemetryReporter extends EventEmitter {
       payload.alerts = alertsToSend;
     }
 
-    // Include deploy status if active
-    if (this._deployStatus) {
-      payload.deployStatus = this._deployStatus;
-      const terminalPhases = ['success', 'failed', 'rolled_back'];
-      if (terminalPhases.includes(this._deployStatus.phase)) {
-        this._deployStatus = null; // Clear after terminal state is sent
-      }
-    }
+    const deployStatus = this.takeDeployStatus();
+    if (deployStatus) payload.deployStatus = deployStatus;
 
     // Stay within the server's per-request item limits. Older items that do not
     // fit wait in the buffers for the next flush.
@@ -536,7 +546,10 @@ export class TelemetryReporter extends EventEmitter {
       dropped += this.restoreBuffers(overflow) + this.suspects.add(batchOf(sent));
     } else {
       dropped += this.restoreBuffers(overflow, sent);
-      this._deployStatus ??= sent.deployStatus ?? null;
+      // Unless there is a newer one by now
+      if (deployStatus && sent.deployStatus && !this.deployStatuses.has(deployStatus.targetId)) {
+        this.deployStatuses.set(deployStatus.targetId, sent.deployStatus);
+      }
     }
     dropped += this.suspects.add(held);
     if (result === 'ok' && dropped + shortened === 0) this.limitExceededStreak = false;

@@ -1,6 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { type AddressInfo, createServer } from 'node:net';
 import { join } from 'node:path';
 import { BIN } from './setup.js';
 
@@ -57,12 +57,25 @@ export class IsolatedHome {
   }
 }
 
-export function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer().once('error', reject);
-    server.listen(0, () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
+/** Listens for a moment and says on which port, or 0 if it was taken. */
+function tryPort(port: number, host?: string): Promise<number> {
+  return new Promise((resolve) => {
+    const server = createServer().once('error', () => resolve(0));
+    server.listen({ port, host }, () => {
+      const { port: opened } = server.address() as AddressInfo;
+      server.close(() => resolve(opened));
     });
   });
+}
+
+/**
+ * A port that a program can listen on, on all addresses or only on 127.0.0.1. The
+ * system also hands out ports for which one of the two fails, so both are tried.
+ */
+export async function freePort(): Promise<number> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = await tryPort(0);
+    if (port && (await tryPort(port)) && (await tryPort(port, '127.0.0.1'))) return port;
+  }
+  throw new Error('No free port found');
 }

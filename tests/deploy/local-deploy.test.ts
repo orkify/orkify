@@ -9,6 +9,7 @@ import {
   readlinkSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1086,8 +1087,7 @@ describe('DeployExecutor — verifySha256', () => {
     };
   }
 
-  it('sha256 mismatch causes deploy failure', async () => {
-    // Create a valid tarball but with wrong sha256 in command
+  it('an install command that fails stops the deploy', async () => {
     const projectDir = join(tempDir, 'project');
     mkdirSync(projectDir, { recursive: true });
     writeFileSync(join(projectDir, 'package.json'), JSON.stringify({ name: 'test' }));
@@ -1099,10 +1099,6 @@ describe('DeployExecutor — verifySha256', () => {
     const telemetry = createStubTelemetry();
     const logSpy = vi.spyOn(console, 'log');
 
-    // Remote deploy path: no localTarball, so it downloads. We need to mock fetch.
-    // Instead, test via the local path but without setting localTarball — that triggers download.
-    // Actually, verifySha256 is only called for remote deploys. Let's test the cleanup flow instead.
-    // Test: runCommand failure causes deploy failure
     const deploysDir = join(tempDir, 'deploys');
     const cmd = makeCmd();
     const options: DeployOptions = {
@@ -1313,6 +1309,15 @@ describe('DeployExecutor — cleanupOldReleases', () => {
     const telemetry = createStubTelemetry();
     const deploysDir = join(tempDir, 'deploys');
 
+    // Left behind by a daemon that died during a deploy, and of a deploy that still runs
+    mkdirSync(join(deploysDir, 'releases'), { recursive: true });
+    const [leftover, inUse] = ['v1-aa.tar.gz', 'v2-bb.tar.gz'].map((name) =>
+      join(deploysDir, 'releases', name)
+    );
+    for (const file of [leftover, inUse]) writeFileSync(file, '');
+    const twoHoursAgo = Date.now() / 1000 - 2 * 60 * 60;
+    utimesSync(leftover, twoHoursAgo, twoHoursAgo);
+
     for (let version = 1; version <= 5; version++) {
       const cmd: DeployCommand = {
         type: 'deploy',
@@ -1357,6 +1362,7 @@ describe('DeployExecutor — cleanupOldReleases', () => {
     expect(remaining.length).toBeLessThanOrEqual(4);
     // Latest version should always exist
     expect(remaining).toContain('local-5');
+    expect([leftover, inUse].map((file) => existsSync(file))).toEqual([false, true]);
 
     rmSync(tarPath);
   });

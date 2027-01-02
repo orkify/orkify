@@ -13,6 +13,9 @@ vi.mock('../../src/constants.js', async (importOriginal) => ({
 
 const { CommandPoller } = await import('../../src/deploy/CommandPoller.js');
 const { DeployExecutor } = await import('../../src/deploy/DeployExecutor.js');
+const { generateKeys, signArtifact } = await import('../../src/deploy/signing.js');
+const keys = generateKeys('web');
+const file = { sha256: 'a'.repeat(64), sizeBytes: 1024 };
 
 // As the dashboard sends it
 const command = {
@@ -21,8 +24,8 @@ const command = {
   targetId: '5a3c7a80-52a3-4a8e-8f0e-0a7d9f0c1b22',
   artifactId: 'c2f9e1d4-1b7a-4f3e-a9d6-7e5b8c0d3f44',
   version: 12,
-  sha256: 'a'.repeat(64),
-  sizeBytes: 1024,
+  ...file,
+  signature: signArtifact(keys.signKey, file),
   downloadToken: 'dtok_x',
   downloadUrl: 'https://storage.example/artifact.tar.gz?X-Amz-Signature=abc',
   deployConfig: { install: 'npm ci' },
@@ -43,6 +46,7 @@ describe('deploy commands from the dashboard', () => {
     // Whatever this machine has set or saved
     vi.stubEnv('ORKIFY_REMOTE_DEPLOYS', 'on');
     vi.stubEnv('ORKIFY_ALLOW_SECRET_ENV', undefined);
+    vi.stubEnv('ORKIFY_DEPLOY_VERIFY_KEYS', keys.verifyKey);
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation((...args) => {
@@ -72,6 +76,44 @@ describe('deploy commands from the dashboard', () => {
     await Promise.all(execute.mock.results.map((result) => result.value));
     return execute.mock.calls.length;
   }
+
+  describe('that the dashboard sends again', () => {
+    const FINAL = ['failed', 'rolled_back', 'success'];
+    const results = () =>
+      telemetry.setDeployStatus.mock.calls.map(([s]) => s).filter((s) => FINAL.includes(s.phase));
+
+    it('run once, and their result is reported again', async () => {
+      const config = { apiKey: 'k', apiHost: 'https://api.example' };
+      const poller = new CommandPoller(config, null as never, telemetry as never);
+      let finish = (_: { success: boolean }) => {};
+      const execute = vi
+        .spyOn(DeployExecutor.prototype, 'execute')
+        .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+      commands = [command, command];
+      await poller.fetchAndExecute();
+      await poller.fetchAndExecute();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(telemetry.setDeployStatus).not.toHaveBeenCalled();
+      finish({ success: true });
+
+      // Another host or deployment is another command. This one fails, as it is no tarball.
+      const second = { ...command, deployId: command.targetId };
+      commands = [second];
+      await poller.fetchAndExecute();
+      await Promise.all(execute.mock.results.map((result) => result.value));
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(results()).toHaveLength(1);
+      await poller.fetchAndExecute();
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(results()).toHaveLength(2);
+      expect(results()[1]).toEqual(results()[0]);
+      expect(results()[1]).toMatchObject({ deployId: second.deployId, phase: 'failed' });
+      // Whatever changed since, it ended as it did
+      vi.stubEnv('ORKIFY_REMOTE_DEPLOYS', 'off');
+      await poller.fetchAndExecute();
+      expect(results()[2]).toEqual(results()[0]);
+    });
+  });
 
   it('with a path as artifactId are refused before anything is created', async () => {
     commands = [{ ...command, artifactId: '../../x' }];

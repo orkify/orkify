@@ -573,13 +573,13 @@ The `mcp` section is only present when the MCP HTTP server is running at snapsho
 
 `orkify restore` brings back what was running. It never moves to another version — that takes a deploy.
 
-1. **With `ORKIFY_API_KEY` + a deploy from the dashboard** — orkify starts the release that was last deployed with success on this server. The files come from disk, the secrets from the dashboard. If the files are gone, exactly that artifact is downloaded again. If the dashboard cannot be reached, orkify falls back to the local snapshot file, and without a snapshot it starts the release only if it was deployed without secrets.
+1. **With `ORKIFY_API_KEY` + a deploy from the dashboard** — orkify starts the release that was last deployed with success on this server. The files come from disk, the secrets from the dashboard. If the files are gone, exactly that artifact is downloaded again, if it is [signed](#signed-deploys) with a key of the server. If the dashboard cannot be reached, orkify falls back to the local snapshot file, and without a snapshot it starts the release only if it was deployed without secrets.
 2. **Without API key or deploy, or after `orkify deploy local`** — orkify goes straight to the local snapshot file (`~/.orkify/snapshot.yml`).
 3. **`--no-remote`** — skips the dashboard entirely, always uses the local snapshot.
 
 Every successful deploy brings an existing `~/.orkify/snapshot.yml` up to date, so the snapshot never starts a new release with the settings of an older one. It is saved the way you saved it: a snapshot made with `--no-env` stays without environment variables, and its `mcp` section is kept. Without a snapshot none is created, and snapshots in other files are left alone.
 
-On a new server with neither a deploy nor a snapshot, orkify asks the dashboard for the last successful deployment of this agent and installs it. An artifact that was only uploaded is not installed.
+On a new server with neither a deploy nor a snapshot, orkify asks the dashboard for the last successful deployment of this agent and installs it. An artifact that was only uploaded is not installed. The server needs its [public key](#signed-deploys) first, like for any deploy from the dashboard.
 
 ```bash
 # Restore the last deployed release (if any), otherwise the snapshot
@@ -705,7 +705,7 @@ sudo touch /etc/orkify/env
 sudo chmod 600 /etc/orkify/env
 ```
 
-The service template looks for `/etc/orkify/env` and loads it if present. Variables defined there are available to all orkify-managed processes. The file is read by systemd as root before dropping privileges, so `chmod 600` keeps your secrets safe while still injecting them into the process environment.
+The service template looks for `/etc/orkify/env` and loads it if present. Variables defined there are available to all orkify-managed processes. If orkify runs for several users, put what is only for one of them into `/etc/orkify/<user>.env`, created in the same way with `chmod 600`; units installed before version 1.4.0 need the line `EnvironmentFile=-/etc/orkify/%i.env` for that. The file is read by systemd as root before dropping privileges, so `chmod 600` keeps your secrets safe while still injecting them into the process environment.
 
 `ORKIFY_API_KEY`, `ORKIFY_API_HOST` and the [deploy settings](#securing-deploys-on-the-server) are the exception: only the orkify daemon uses them. Managed processes and deploy commands do not see them. Install and build commands get other variables only [if you list them](#secrets-during-install-and-build).
 
@@ -856,6 +856,15 @@ orkify includes built-in deployment with automatic rollback. Create a tarball of
 
 ### Deploy Quick Start
 
+Servers only run signed artifacts from the dashboard. Create a key pair once per project, and put the public key on your servers ([how to](#signed-deploys)):
+
+```bash
+orkify deploy keygen my-app
+export ORKIFY_DEPLOY_SIGNING_KEY="$(cat ~/.orkify/signing-keys/my-app.key)"
+```
+
+Then upload:
+
 ```bash
 # First time: configure deploy settings (saved to orkify.yml)
 orkify deploy upload --interactive
@@ -893,12 +902,13 @@ deploy:
 
 #### Upload Options
 
-| Flag                  | Description                                       |
-| --------------------- | ------------------------------------------------- |
-| `--interactive`       | Prompt for deploy settings (saved to orkify.yml)  |
-| `--npm-version-patch` | Bump package.json patch version before upload     |
-| `--api-key <key>`     | API key (alternative to `ORKIFY_API_KEY` env var) |
-| `--api-host <url>`    | Override API host URL                             |
+| Flag                        | Description                                                                                          |
+| --------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `--interactive`             | Prompt for deploy settings (saved to orkify.yml)                                                     |
+| `--npm-version-patch`       | Bump package.json patch version before upload. Runs no `version` scripts                             |
+| `--api-key <key>`           | API key (alternative to `ORKIFY_API_KEY` env var)                                                    |
+| `--api-host <url>`          | Override API host URL                                                                                |
+| `--signing-key-file <path>` | [Sign](#signed-deploys) with the key in this file (required, or `ORKIFY_DEPLOY_SIGNING_KEY` env var) |
 
 ### Local Deploy
 
@@ -984,18 +994,59 @@ This keeps secrets away from scripts that read their environment. It is not a sa
 
 ### Securing Deploys on the Server
 
-Two settings limit what the dashboard can do on a server. Set them where the daemon gets its environment, e.g. in `/etc/orkify/env`, and restart the service (`systemctl restart`). The dashboard cannot change them.
+Three settings limit what the dashboard can do on a server. Set them where the daemon gets its environment, e.g. in `/etc/orkify/env`, and restart the service (`systemctl restart`). The dashboard cannot change them.
 
-| Variable                  | Description                                                                                                 |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `ORKIFY_REMOTE_DEPLOYS`   | `off` refuses every deploy from the dashboard. Metrics, logs, alerts and `orkify deploy local` keep working |
-| `ORKIFY_ALLOW_SECRET_ENV` | Names of blocked project secrets to allow, separated by commas, e.g. `NODE_OPTIONS`                         |
+| Variable                    | Description                                                                                                                                               |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ORKIFY_REMOTE_DEPLOYS`     | `off` refuses every deploy from the dashboard. Metrics, logs, alerts and `orkify deploy local` keep working                                               |
+| `ORKIFY_ALLOW_SECRET_ENV`   | Names of blocked project secrets to allow, separated by commas, e.g. `NODE_OPTIONS`                                                                       |
+| `ORKIFY_DEPLOY_VERIFY_KEYS` | Public keys, separated by commas. Deploys from the dashboard need a signature of one of them. Without a key, all are refused ([details](#signed-deploys)) |
 
 Remote deploys stay off, also for a daemon that is started later without the setting, until you set `ORKIFY_REMOTE_DEPLOYS=on` and restart the service (without a service: run `orkify kill`, then start again with `on`). Removing the variable or `orkify daemon-reload` is not enough. A remote deploy that is running when you turn them off stops, unless it already went live. Any value other than `on`, `1`, `true` or `yes` counts as `off`.
 
 With `ORKIFY_REMOTE_DEPLOYS=off`, `orkify restore` still starts a release that is on disk, with the project secrets from the dashboard, but never downloads one. It does not cover an MCP server started with `--advanced-http`, whose keys are managed in the dashboard: a key with access to `up` can start scripts.
 
 **Blocked secrets.** Some environment variables decide which code a program runs or whom it trusts, such as `NODE_OPTIONS`, `NODE_PATH`, `LD_PRELOAD`, `BASH_ENV`, `PATH`, `GIT_SSH_COMMAND`, `npm_config_*`, `AWS_CONFIG_FILE` and `NODE_TLS_REJECT_UNAUTHORIZED`. As project secrets they are blocked: a deploy fails before anything changes and names them, and `orkify restore` starts the app without them and prints a warning. The same happens to names and values that no environment can hold. The list covers the known names; it cannot cover every program and library. You can still set them on the server or in `orkify.yml`. For more memory, for example, use `nodeArgs: ['--max-old-space-size=4096']`.
+
+### Signed Deploys
+
+Your servers only run artifacts from the dashboard that you signed: not even a dashboard that was taken over can bring its own code to them. This cannot be turned off. A server without a key refuses every deploy from the dashboard.
+
+```bash
+orkify deploy keygen my-app
+```
+
+This creates two keys, named after the project:
+
+1. **The private key signs.** It is in `~/.orkify/signing-keys/my-app.key`. Store its content as the secret `ORKIFY_DEPLOY_SIGNING_KEY` in your CI, and `orkify deploy upload` signs every artifact. Without a key it uploads nothing. It never packs the key: a `*.key` or `*.pem` file with it is left out like other private keys, and with the key in any other file the upload stops. Keep it away from your servers and from the dashboard.
+2. **The public key checks.** Put the line that the command prints into the environment of orkify on each server, e.g. `/etc/orkify/env`, and restart the service. If orkify runs for several users, give each one only the key of its own project, in `/etc/orkify/<user>.env`. A unit installed before version 1.4.0 ignores that file until you add the line `EnvironmentFile=-/etc/orkify/%i.env` next to the one for `/etc/orkify/env`:
+
+```bash
+ORKIFY_DEPLOY_VERIFY_KEYS=orkify-verify:my-app:...
+```
+
+3. **Check that it is on.** `~/.orkify/daemon.log` on the server says `Deploys from the dashboard need a signature of: my-app (SHA256:...)`, with the fingerprint that `keygen` printed.
+
+Take the public key from there or from your own notes, never from the dashboard, which shows the public keys of a project as well: one that was taken over would show you its own.
+
+For every deploy from the dashboard and before anything is unpacked, the server checks that
+
+- the signature is by one of its keys, and for the name of that key
+- the file is the one that was signed
+- the artifact is newer than the newest one that ran on this server, or ran there before. So you can roll back, but nobody can bring in an old version that this server skipped. To deploy one, upload it again. Each server only knows its own past: on one that was added or rebuilt later, a rollback to an older version is refused until you upload that version again. A server that ran none yet accepts any that was ever signed
+
+The commands, processes and all other deploy settings come from the signed `orkify.yml`, never from the dashboard. Project secrets still do: a secret with the name of a variable in `env` replaces it. If a check fails, the running version stays and the dashboard shows the reason.
+
+**In CI**, sign in a job of its own, without the dependencies of your project: code that runs next to the key can steal it, or change the files before they are signed. `orkify deploy upload` needs only the source. On GitHub, put the key into an environment with required reviewers.
+
+**To replace a key**, add the new public key on the servers next to the old one, switch the secret in your CI, upload and deploy, then remove the old public key. From then on, you cannot roll back to artifacts that were signed with the old key: upload that version again. If a private key was stolen, remove its public key first.
+
+- The keys stay in effect, also for a daemon that is started later without the setting, until you set other ones and restart the service (without a service: run `orkify kill`, then `orkify restore` with the new setting). `orkify run` applies its setting as well, also for later daemons of the same user. Any command can bring the first keys. Later, only `orkify restore` changes them, which is what the service runs. Other commands can come from a shell with an old setting; they print a warning. `orkify daemon-reload` is not enough. `~/.orkify/daemon.log` shows the fingerprints of the keys at every start, and a deployment in the dashboard says **Signature verified** for each server that checked it. With no key, or a value that is none, the server refuses all deploys from the dashboard.
+- A signature does not say what an artifact is meant for. Use one key pair per project, and another one for staging: whatever is signed with the key of production can be deployed there. Sign only what may go live.
+- `orkify deploy local` needs no signature: whoever can run it has access to the server already. It does not count as the newest version either: a signed artifact that was uploaded before it can still be deployed.
+- Releases that are on the server already are started without a check, for example by `orkify restore`.
+- The dashboard still supplies the project secrets, apart from the blocked ones, and can restart or stop your processes. An MCP server started with `--advanced-http` has its keys managed there as well, and a key with access to `up` can start scripts.
+- **Upgrading from a version before 1.4.0:** those versions run unsigned artifacts. First update the CLI where you upload, for example in your CI, and give it the private key. Then put the public key on the server, and upgrade the server last. Releases that are on the server keep running and come back after a restart, but nothing new can be deployed from the dashboard until the key is set. To go back to an unsigned version, upload it again.
 
 ### Deploy Lifecycle
 
@@ -1016,7 +1067,7 @@ On deploy (both local and remote), orkify **reconciles** running processes again
 
 If the project secrets cannot be fetched from the dashboard, the deploy fails before anything changes, and the running version stays.
 
-The daemon keeps the previous release on disk. If the new version does not start, or workers crash within the monitoring window, orkify automatically rolls back to the previous version.
+The daemon keeps the previous release on disk. If the new version does not start, or workers crash within the monitoring window, orkify automatically rolls back to the previous version. Another deploy, such as a rollback that you start yourself, does not wait for that window: it replaces the version at once, and the one before counts as failed.
 
 ## SaaS Platform
 

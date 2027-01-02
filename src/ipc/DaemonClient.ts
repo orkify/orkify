@@ -25,6 +25,11 @@ import {
   TELEMETRY_DEFAULT_API_HOST,
 } from '../constants.js';
 import { remoteDeploysOff, turnRemoteDeploysOff } from '../deploy/remote-deploys.js';
+import {
+  replacedVerifyKeys,
+  saveFirstVerifyKeys,
+  saveNewVerifyKeys,
+} from '../deploy/verify-keys.js';
 import { createPidFile, isAlive } from '../pid-file.js';
 import { mkdirPrivate, PRIVATE_FILE_MODE } from '../private-files.js';
 import {
@@ -52,6 +57,10 @@ export class DaemonClient {
   private streamHandlers = new Map<string, (data: unknown) => void>();
   private progressHandlers = new Map<string, (data: unknown) => void>();
   private spawnEnv: Record<string, string> = {};
+  private mayChangeKeys = false;
+  private stopping = false;
+  /** What the first keys mean, if this command brought them to the daemon that it starts. */
+  private firstKeys: string | undefined;
   private closedResolve: (() => void) | null = null;
   private closedPromise: null | Promise<void> = null;
 
@@ -112,11 +121,20 @@ export class DaemonClient {
     // without. Also to one that was just started: it can be that of another command.
     // Those for deploys count without a key as well, as a later command can bring one.
     const { ORKIFY_API_KEY, ORKIFY_REMOTE_DEPLOYS, ORKIFY_ALLOW_SECRET_ENV } = process.env;
+    const { ORKIFY_DEPLOY_VERIFY_KEYS } = process.env;
+    const keptKeys = this.firstKeys ?? saveNewVerifyKeys();
+    this.firstKeys = undefined;
+    if (keptKeys && !this.stopping) console.error(`Warning: ${keptKeys}`);
     if (ORKIFY_REMOTE_DEPLOYS && remoteDeploysOff(ORKIFY_REMOTE_DEPLOYS)) {
       // The daemon saves it as well, but not an older one, and nobody would see it fail
       turnRemoteDeploysOff(ORKIFY_REMOTE_DEPLOYS);
     }
-    if (ORKIFY_API_KEY || ORKIFY_REMOTE_DEPLOYS || ORKIFY_ALLOW_SECRET_ENV !== undefined) {
+    if (
+      ORKIFY_API_KEY ||
+      ORKIFY_REMOTE_DEPLOYS ||
+      ORKIFY_DEPLOY_VERIFY_KEYS ||
+      ORKIFY_ALLOW_SECRET_ENV !== undefined
+    ) {
       this.configureTelemetry();
     }
   }
@@ -129,6 +147,7 @@ export class DaemonClient {
       sourceContext: process.env.ORKIFY_SOURCE_CONTEXT,
       remoteDeploys: process.env.ORKIFY_REMOTE_DEPLOYS,
       allowSecretEnv: process.env.ORKIFY_ALLOW_SECRET_ENV,
+      deployVerifyKeys: process.env.ORKIFY_DEPLOY_VERIFY_KEYS,
     });
     // Fire-and-forget — don't block the caller waiting for a response
     this.socket.write(serialize(req));
@@ -214,7 +233,7 @@ export class DaemonClient {
       const child = spawn(process.execPath, [daemonScript], {
         detached: true,
         stdio: ['ignore', logFd, logFd],
-        env: { ...process.env, ...this.spawnEnv },
+        env: this.daemonEnv(),
       });
       this.spawnEnv = {};
 
@@ -364,6 +383,32 @@ export class DaemonClient {
 
   setSpawnEnv(env: Record<string, string>): void {
     this.spawnEnv = env;
+  }
+
+  /**
+   * For the command that the service starts. Any other one can come from a shell with an
+   * old ORKIFY_DEPLOY_VERIFY_KEYS, for example one of a key that was stolen since.
+   */
+  allowKeyChange(): void {
+    this.mayChangeKeys = true;
+  }
+
+  /** The daemon will not run for long, so what it does not apply is no problem. */
+  expectStop(): void {
+    this.stopping = true;
+  }
+
+  private daemonEnv(): NodeJS.ProcessEnv {
+    this.firstKeys = saveFirstVerifyKeys();
+    const env = { ...process.env, ...this.spawnEnv };
+    const replaced = replacedVerifyKeys(env.ORKIFY_DEPLOY_VERIFY_KEYS);
+    if (!replaced) return env;
+    // Without the setting, the daemon takes the saved keys. connect() has the warning.
+    if (!this.mayChangeKeys) return { ...env, ORKIFY_DEPLOY_VERIFY_KEYS: '' };
+    console.error(
+      `Note: ORKIFY_DEPLOY_VERIFY_KEYS replaces the keys that orkify had until now: ${replaced}`
+    );
+    return env;
   }
 
   disconnect(): void {

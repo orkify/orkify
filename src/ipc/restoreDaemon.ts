@@ -6,16 +6,24 @@ import { DaemonClient } from './DaemonClient.js';
 
 /**
  * Settings of the old daemon for the new one. Those of the caller win where they are
- * newer (allowed secrets) or stricter (remote deploys).
+ * newer (allowed secrets) or stricter (remote deploys). Keys for signed deploys only count
+ * if the old daemon had none: this shell can still have one that was replaced.
  */
 export function handOverEnv(
   previous: Record<string, string>,
   own: NodeJS.ProcessEnv = process.env
 ): Record<string, string> {
   const env = { ...previous };
-  const { ORKIFY_REMOTE_DEPLOYS: deploys, ORKIFY_ALLOW_SECRET_ENV: allowed } = own;
+  const {
+    ORKIFY_REMOTE_DEPLOYS: deploys,
+    ORKIFY_ALLOW_SECRET_ENV: allowed,
+    ORKIFY_DEPLOY_VERIFY_KEYS: keys,
+  } = own;
   if (deploys && remoteDeploysOff(deploys)) env.ORKIFY_REMOTE_DEPLOYS = deploys;
   if (allowed !== undefined) env.ORKIFY_ALLOW_SECRET_ENV = allowed;
+  if (previous.ORKIFY_DEPLOY_VERIFY_KEYS === undefined && keys) {
+    env.ORKIFY_DEPLOY_VERIFY_KEYS = keys;
+  }
   return env;
 }
 
@@ -29,6 +37,9 @@ export async function restoreDaemon(
   daemonEnv?: Record<string, string>
 ): Promise<IPCResponse> {
   if (daemonEnv) client.setSpawnEnv(handOverEnv(daemonEnv));
+  // Keys of the old daemon count, also if it could not save them. Without `daemonEnv`,
+  // this process has its environment.
+  if (!daemonEnv || daemonEnv.ORKIFY_DEPLOY_VERIFY_KEYS) client.allowKeyChange();
 
   // Wait for old daemon to fully exit
   const deadline = Date.now() + 10_000;

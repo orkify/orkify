@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DeployCommand, DeploySettings } from '../../src/types/index.js';
 import { DeployExecutor } from '../../src/deploy/DeployExecutor.js';
+import { generateKeys, signArtifact } from '../../src/deploy/signing.js';
 import { createTarball } from '../../src/deploy/tarball.js';
 
 /** Runs install and build commands for real. Nothing is started. */
@@ -39,10 +40,14 @@ describe.skipIf(process.platform === 'win32')('secrets during install and build'
   }) {
     const project = join(root, 'project');
     mkdirSync(project);
+    // The commands of a remote deploy come from the signed file
+    const steps = options.remote
+      ? `  install: env > ${root}/install.txt\n  build: env > ${root}/build.txt\n`
+      : `  install: 'true'\n`;
     const files = {
       'app.js': '',
       'orkify.yml':
-        `version: 1\ndeploy:\n  install: 'true'\n${options.yml ?? ''}` +
+        `version: 1\ndeploy:\n${steps}${options.yml ?? ''}` +
         `processes:\n  - name: app\n    script: app.js\n`,
       ...options.files,
     };
@@ -77,6 +82,9 @@ describe.skipIf(process.platform === 'win32')('secrets during install and build'
       cmd.sizeBytes = data.length;
       cmd.sha256 = createHash('sha256').update(data).digest('hex');
       cmd.downloadUrl = 'https://storage.example/a.tar.gz';
+      const keys = generateKeys('web');
+      vi.stubEnv('ORKIFY_DEPLOY_VERIFY_KEYS', keys.verifyKey);
+      cmd.signature = signArtifact(keys.signKey, cmd);
     }
     const executor = new DeployExecutor(
       { apiKey: '', apiHost: '' },
@@ -117,6 +125,7 @@ describe.skipIf(process.platform === 'win32')('secrets during install and build'
     const { install, build } = await deploy({
       secrets: { DATABASE_URL: 'db-value' },
       fromDashboard: all,
+      remote: true,
     });
     expect(install).toContain('PATH=');
     expect(install + build).not.toContain('db-value');

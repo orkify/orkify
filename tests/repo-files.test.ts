@@ -18,6 +18,14 @@ describe('README', () => {
   });
 });
 
+describe('systemd unit', () => {
+  it('loads the settings of all users, and then those of its own user', () => {
+    const files = [...read('boot/systemd/orkify@.service').matchAll(/^EnvironmentFile=(.*)$/gm)];
+    // The dash: a missing file is no error
+    expect(files.map((m) => m[1])).toEqual(['-/etc/orkify/env', '-/etc/orkify/%i.env']);
+  });
+});
+
 describe('GitHub workflows', () => {
   it('use actions by commit, with the version as a comment', () => {
     const dir = '.github/workflows';

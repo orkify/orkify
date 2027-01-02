@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -18,6 +19,7 @@ import {
   IPC_DEPLOY_TIMEOUT,
   IPCMessageType,
   ORKIFY_CONFIG_FILE,
+  ORKIFY_HOME,
   TELEMETRY_DEFAULT_API_HOST,
 } from '../../constants.js';
 import {
@@ -28,8 +30,10 @@ import {
   saveOrkifyConfig,
 } from '../../deploy/config.js';
 import { parseEnvFile } from '../../deploy/env.js';
+import { generateKeys, parseSignKey, signArtifact } from '../../deploy/signing.js';
 import { createTarball } from '../../deploy/tarball.js';
 import { daemonClient } from '../../ipc/DaemonClient.js';
+import { mkdirPrivate, PRIVATE_FILE_MODE } from '../../private-files.js';
 import { printable, printableLog, printableMessage } from '../../sanitize.js';
 
 export const deployCommand = new Command('deploy').description('Deployment commands');
@@ -42,11 +46,16 @@ deployCommand
   .option('--api-host <url>', 'API host (or ORKIFY_API_HOST env)')
   .option(
     '--npm-version-patch',
-    'Bump package.json patch version before upload (e.g. 1.0.0 → 1.0.1)'
+    'Bump package.json patch version before upload (e.g. 1.0.0 → 1.0.1). Runs no version scripts'
   )
   .option('--no-sourcemaps', 'Exclude .map files from the artifact')
+  .option(
+    '--signing-key-file <path>',
+    'Private key that signs the artifact (required, or ORKIFY_DEPLOY_SIGNING_KEY env)'
+  )
   .action(async (dir: string | undefined, options) => {
     try {
+      const signKey = takeSigningKey(options.signingKeyFile);
       const projectDir = resolve(dir ?? process.cwd());
       const apiKey = options.apiKey || process.env.ORKIFY_API_KEY;
       const apiHost = options.apiHost || process.env.ORKIFY_API_HOST || TELEMETRY_DEFAULT_API_HOST;
@@ -88,7 +97,11 @@ deployCommand
       if (options.npmVersionPatch) {
         const current = (readPackageJson(projectDir).version as string) || '0.0.0';
         // A shell, because npm is a .cmd file on Windows. The command is constant.
-        execSync('npm version patch --no-git-tag-version', { cwd: projectDir, stdio: 'pipe' });
+        // Next to the signing key, no script of the project may run.
+        execSync('npm version patch --no-git-tag-version --ignore-scripts', {
+          cwd: projectDir,
+          stdio: 'pipe',
+        });
         const bumped = (readPackageJson(projectDir).version as string) || current;
         console.log(chalk.dim(`  version: ${printable(current)} → ${printable(bumped)}`));
       }
@@ -133,6 +146,7 @@ deployCommand
             gitAuthor: gitMeta.gitAuthor,
             gitMessage: gitMeta.gitMessage,
             deployConfig: config.deploy,
+            signature: signArtifact(signKey, { sha256, sizeBytes: tarStat.size }),
           }),
         });
 
@@ -141,8 +155,9 @@ deployCommand
           throw new Error(`Artifact upload failed: ${msg}`);
         }
 
-        const { artifactId, uploadUrl, version } = (await uploadResp.json()) as {
+        const { artifactId, uploadUrl, version, signed } = (await uploadResp.json()) as {
           artifactId: string;
+          signed?: boolean;
           uploadUrl: string;
           version: number;
         };
@@ -182,9 +197,60 @@ deployCommand
             `✓ Artifact v${printable(version)} uploaded (${sizeStr}, ${sha256.slice(0, 12)}...)`
           )
         );
+        const { name, fingerprint } = parseSignKey(signKey);
+        console.log(chalk.dim(`  Signed as ${name} (${fingerprint})`));
+        if (signed !== true) {
+          console.log(
+            chalk.yellow(
+              '  Warning: the dashboard did not keep the signature. Servers will refuse this artifact'
+            )
+          );
+        }
       } finally {
         rmSync(tarPath, { force: true });
       }
+    } catch (err) {
+      console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
+      process.exit(1);
+    }
+  });
+
+deployCommand
+  .command('keygen <name>')
+  .description('Create a key pair for signed deploys, named after the project')
+  .action((name: string) => {
+    try {
+      const { signKey, verifyKey } = generateKeys(name);
+      const dir = join(ORKIFY_HOME, 'signing-keys');
+      const file = join(dir, `${name}.key`);
+      mkdirPrivate(ORKIFY_HOME);
+      mkdirPrivate(dir);
+      try {
+        writeFileSync(file, `${signKey}\n`, { flag: 'wx', mode: PRIVATE_FILE_MODE });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        throw new Error(`${file} exists already. Move it away first to create a new key`, {
+          cause: err,
+        });
+      }
+      const lines = [
+        chalk.green(`✓ Created the key pair "${name}" (${parseSignKey(signKey).fingerprint})`),
+        '',
+        'Private key, it signs your artifacts. Keep it out of the project and off your servers:',
+        `  ${printable(file)}`,
+        '  In CI, store its content as the secret ORKIFY_DEPLOY_SIGNING_KEY for `orkify deploy upload`',
+        '',
+        'Public key, it checks them. On each server, add this line to the environment of orkify',
+        '(e.g. /etc/orkify/env, or /etc/orkify/<user>.env with mode 600 if there are several users) and restart the service:',
+        `  ORKIFY_DEPLOY_VERIFY_KEYS=${verifyKey}`,
+        '',
+        'A systemd unit from before 1.4.0 ignores /etc/orkify/<user>.env until you add the line',
+        '  EnvironmentFile=-/etc/orkify/%i.env',
+        '',
+        'Until then, the server refuses all deploys from the dashboard. Afterwards, check that',
+        '~/.orkify/daemon.log on the server says "need a signature of" with the fingerprint above.',
+      ];
+      console.log(lines.join('\n'));
     } catch (err) {
       console.error(chalk.red(`✗ Error: ${printableMessage((err as Error).message)}`));
       process.exit(1);
@@ -323,6 +389,41 @@ deployCommand
       daemonClient.disconnect();
     }
   });
+
+function readKeyFile(file: string): string {
+  try {
+    return readFileSync(resolve(file), 'utf-8');
+  } catch (err) {
+    // Without the path, which can be the key itself by mistake, and ends up in a CI log
+    const { code } = err as NodeJS.ErrnoException;
+    throw new Error(`The file of --signing-key-file cannot be read (${code})`, { cause: err });
+  }
+}
+
+/**
+ * The key to sign with. Throws if there is none, as servers refuse what is not signed.
+ * Removes it from the environment that git and npm get. That is no protection from code
+ * that wants the key: the system still shows how this process was started. Such code must
+ * not run here at all, see the README.
+ */
+function takeSigningKey(file: string | undefined): string {
+  const fromEnv = process.env.ORKIFY_DEPLOY_SIGNING_KEY;
+  delete process.env.ORKIFY_DEPLOY_SIGNING_KEY;
+  const value = file === undefined ? fromEnv : readKeyFile(file);
+  // CI passes a secret that does not exist as an empty variable
+  if (!value?.trim()) {
+    throw new Error(
+      'No signing key, and servers only run signed artifacts. Create a key pair once with ' +
+        '"orkify deploy keygen <project>", then set ORKIFY_DEPLOY_SIGNING_KEY or use --signing-key-file'
+    );
+  }
+  try {
+    parseSignKey(value);
+  } catch (err) {
+    throw new Error(`The signing key cannot be used. ${(err as Error).message}`, { cause: err });
+  }
+  return value;
+}
 
 /** Create the artifact and say which files were left out of it. */
 async function packProject(

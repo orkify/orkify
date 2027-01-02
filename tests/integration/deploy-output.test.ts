@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { IPCRequest } from '../../src/types/index.js';
 import { IPCMessageType } from '../../src/constants.js';
+import { generateKeys } from '../../src/deploy/signing.js';
 import { createTarball } from '../../src/deploy/tarball.js';
 import { createMessageParser, createResponse, serialize } from '../../src/ipc/protocol.js';
 import { BIN, IS_WINDOWS } from './setup.js';
@@ -146,7 +147,10 @@ describe.skipIf(IS_WINDOWS)('terminal output of deploy and restore', () => {
       join(project, 'orkify.yml'),
       'deploy:\n  install: echo\nprocesses:\n  - name: app\n    script: app.js\n'
     );
-    const output = await run(['deploy', 'upload', project], withDashboard());
+    const output = await run(['deploy', 'upload', project], {
+      ...withDashboard(),
+      ORKIFY_DEPLOY_SIGNING_KEY: generateKeys('web').signKey,
+    });
     expect(output).toContain('.env.a\\x1b[2J');
     expect(output).toContain('Artifact upload failed: web\\x1b[2J');
     expectClean(output);

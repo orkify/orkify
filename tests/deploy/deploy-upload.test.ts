@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +28,7 @@ import {
   parseErrorBody,
 } from '../../src/cli/commands/deploy.js';
 import { collectGitMetadata, getOrkifyConfig, readPackageJson } from '../../src/deploy/config.js';
+import { generateKeys, parseVerifyKeys, verifyArtifact } from '../../src/deploy/signing.js';
 import { createTarball } from '../../src/deploy/tarball.js';
 
 // ---------------------------------------------------------------------------
@@ -150,6 +152,7 @@ describe('deploy upload command', () => {
     savedApiHost = process.env.ORKIFY_API_HOST;
     delete process.env.ORKIFY_API_KEY;
     delete process.env.ORKIFY_API_HOST;
+    vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', generateKeys('app').signKey);
 
     tempDir = mkdtempSync(join(tmpdir(), 'orkify-upload-test-'));
 
@@ -187,6 +190,7 @@ describe('deploy upload command', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(tempDir, { recursive: true, force: true });
     vi.restoreAllMocks();
 
@@ -365,5 +369,151 @@ describe('deploy upload command', () => {
     expect(confirmUrl).toBe('https://api.test.com/api/v1/deploy/upload/art-123/confirm');
     expect(confirmOpts.method).toBe('POST');
     expect(confirmOpts.headers['Authorization']).toBe('Bearer test-key');
+  });
+
+  describe('with a signing key', () => {
+    const keys = generateKeys('web');
+    const trusted = parseVerifyKeys(keys.verifyKey);
+    const succeed = (answer: object = {}) => {
+      fetchSpy
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ ...(await UPLOAD_RESPONSE.json()), ...answer }),
+        })
+        .mockResolvedValueOnce(PUT_RESPONSE)
+        .mockResolvedValueOnce(CONFIRM_RESPONSE);
+    };
+    const sent = () => JSON.parse(fetchSpy.mock.calls[0][1].body);
+    const printed = () => [...logSpy.mock.calls, ...errorSpy.mock.calls].flat().join('\n');
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      // Options stay set from one parse to the next
+      const upload = deployCommand.commands.find((command) => command.name() === 'upload');
+      upload?.setOptionValue('signingKeyFile', undefined);
+    });
+
+    it('signs the file that it uploads', async () => {
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      succeed({ signed: true });
+      const before = Date.now();
+      await runUpload();
+      const signed = verifyArtifact(sent().signature, trusted);
+      expect(signed.sha256).toBe(
+        createHash('sha256').update(fetchSpy.mock.calls[1][1].body).digest('hex')
+      );
+      expect(signed.sizeBytes).toBe(fetchSpy.mock.calls[1][1].body.length);
+      expect(signed.signedAt).toBeGreaterThanOrEqual(before);
+      expect(signed.signedAt).toBeLessThanOrEqual(Date.now());
+      expect(printed()).toContain(`Signed as web (${trusted[0].fingerprint})`);
+      expect(printed()).not.toContain('Warning');
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('reads the key from a file as well', async () => {
+      const file = join(tempDir, 'web.key');
+      writeFileSync(file, `${keys.signKey}\n`);
+      succeed({ signed: true });
+      await runUpload(['--signing-key-file', file]);
+      expect(verifyArtifact(sent().signature, trusted).key.name).toBe('web');
+    });
+
+    it('prefers the file, as it was asked for in this command', async () => {
+      const file = join(tempDir, 'web.key');
+      writeFileSync(file, keys.signKey);
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', generateKeys('other').signKey);
+      succeed({ signed: true });
+      await runUpload(['--signing-key-file', file]);
+      expect(verifyArtifact(sent().signature, trusted).key.name).toBe('web');
+    });
+
+    it('never sends or prints the key, and does not pass it on in the environment', async () => {
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      succeed({ signed: true });
+      let seen: string | undefined = 'not called';
+      vi.mocked(collectGitMetadata).mockImplementation(() => {
+        seen = process.env.ORKIFY_DEPLOY_SIGNING_KEY;
+        return {};
+      });
+      await runUpload();
+      expect(seen).toBeUndefined();
+      const secret = keys.signKey.split(':')[2];
+      expect(JSON.stringify(fetchSpy.mock.calls) + printed()).not.toContain(secret);
+    });
+
+    it('says so when the dashboard does not keep the signature', async () => {
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      succeed();
+      await runUpload();
+      expect(printed()).toContain('did not keep the signature');
+      expect(printed()).toContain('Artifact v1 uploaded');
+    });
+
+    it.each(['nonsense', keys.verifyKey])(
+      'uploads nothing with the unusable key %j',
+      async (value) => {
+        vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', value);
+        vi.mocked(createTarball).mockClear();
+        await runUpload();
+        expect(exitSpy).toHaveBeenCalledWith(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(createTarball).not.toHaveBeenCalled();
+        expect(printed()).toContain('signing key');
+      }
+    );
+
+    it('does not take the other key when the file is empty', async () => {
+      const file = join(tempDir, 'empty.key');
+      writeFileSync(file, '');
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      await runUpload(['--signing-key-file', file]);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('uploads nothing when the file with the key is missing', async () => {
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      await runUpload(['--signing-key-file', join(tempDir, 'missing')]);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('bumps the version, and runs no scripts of the project next to the key', async () => {
+      vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', keys.signKey);
+      const script = (name: string) => `node -e "fs.writeFileSync('ran-${name}','')"`;
+      const scripts = { preversion: script('pre'), postversion: script('post') };
+      const file = join(tempDir, 'package.json');
+      writeFileSync(file, JSON.stringify({ name: 'test-app', version: '1.0.0', scripts }));
+      succeed({ signed: true });
+      await runUpload(['--npm-version-patch']);
+      const upload = deployCommand.commands.find((command) => command.name() === 'upload');
+      upload?.setOptionValue('npmVersionPatch', undefined);
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(JSON.parse(readFileSync(file, 'utf-8')).version).toBe('1.0.1');
+      for (const name of ['pre', 'post']) {
+        expect(existsSync(join(tempDir, `ran-${name}`))).toBe(false);
+      }
+    });
+
+    it('does not print a key that was given instead of a path', async () => {
+      await runUpload(['--signing-key-file', keys.signKey]);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(printed()).toContain('--signing-key-file');
+      expect(printed()).not.toContain(keys.signKey.split(':')[2]);
+    });
+
+    it.each([undefined, '', ' '])(
+      'uploads nothing without a key (%j), and says how to get one',
+      async (value) => {
+        vi.stubEnv('ORKIFY_DEPLOY_SIGNING_KEY', value);
+        vi.mocked(createTarball).mockClear();
+        await runUpload();
+        expect(exitSpy).toHaveBeenCalledWith(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(createTarball).not.toHaveBeenCalled();
+        expect(printed()).toContain('orkify deploy keygen');
+        expect(printed()).toContain('ORKIFY_DEPLOY_SIGNING_KEY');
+      }
+    );
   });
 });

@@ -56,12 +56,16 @@ curl -X POST http://localhost:3050/api/chaos -H 'Content-Type: application/json'
 ## Deploy workflow
 
 ```bash
-# 1. Upload artifact (from project directory)
-orkify deploy upload ./examples/deploy --api-key orkify_xxx
+# 1. Once: create the key pair that signs, and put the public key on the server
+orkify deploy keygen example
 
-# 2. Go to dashboard → Deploys → select artifact → Deploy
+# 2. Upload artifact (from project directory)
+orkify deploy upload ./examples/deploy --api-key orkify_xxx \
+  --signing-key-file ~/.orkify/signing-keys/example.key
 
-# 3. The agent will:
+# 3. Go to dashboard → Deploys → select artifact → Deploy
+
+# 4. The agent will:
 #    - Download the artifact
 #    - Run `npm ci`
 #    - Run `npm run build` (stamps build-info.json + next build)

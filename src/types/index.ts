@@ -164,6 +164,7 @@ export interface DeployRestorePayload {
   artifactId: string;
   sizeBytes: number;
   deployConfig: DeploySettings;
+  signature?: null | string;
   /** The artifact is the last one deployed with success on this host, not just an upload. */
   lastDeployed?: boolean;
 }
@@ -343,6 +344,8 @@ export interface DeployStatus {
     | 'success';
   buildLog?: string;
   error?: string;
+  /** Fingerprint of the key that this server checked the signature with. */
+  verifiedKey?: string;
 }
 
 export interface DeploySettings {
@@ -379,6 +382,8 @@ export interface DeployCommand {
   downloadToken: string;
   downloadUrl: string;
   deployConfig: DeploySettings;
+  /** Made by whoever built the artifact. The server checks it with keys of its own. */
+  signature?: null | string;
 }
 
 export interface DeployLocalPayload {
@@ -444,6 +449,8 @@ export interface TelemetryConfigPayload extends TelemetryConfig {
   remoteDeploys?: string;
   /** ORKIFY_ALLOW_SECRET_ENV of the caller, if set. */
   allowSecretEnv?: string;
+  /** ORKIFY_DEPLOY_VERIFY_KEYS of the caller, if set. */
+  deployVerifyKeys?: string;
 }
 
 // Alert types

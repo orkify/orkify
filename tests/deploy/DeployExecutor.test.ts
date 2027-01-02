@@ -112,40 +112,6 @@ processes:
     expect(resolvedConfigs[0].healthCheck).toBe('/health');
   });
 
-  it('throws when orkify.yml is missing', () => {
-    // No orkify.yml in tempDir — reconcileProcesses now requires it
-    const fileConfig = getOrkifyConfig(tempDir);
-
-    expect(fileConfig).toBeNull();
-
-    // DeployExecutor.reconcileProcesses would throw
-    if (!fileConfig?.processes?.length) {
-      expect(() => {
-        throw new Error('No processes defined in orkify.yml');
-      }).toThrow('No processes defined in orkify.yml');
-    }
-  });
-
-  it('DeployCommand includes deployConfig field', () => {
-    // Verify the shape matches the DeployCommand interface
-    const cmd = {
-      type: 'deploy' as const,
-      deployId: 'deploy-1',
-      targetId: 'target-1',
-      artifactId: 'abc123',
-      version: 1,
-      sha256: 'abc',
-      sizeBytes: 1024,
-      downloadToken: 'token',
-      downloadUrl: 'http://example.com/dl',
-      deployConfig: { install: 'npm ci', build: 'npm run build', crashWindow: 30 },
-    };
-
-    expect(cmd.deployConfig.install).toBe('npm ci');
-    expect(cmd.deployConfig.build).toBe('npm run build');
-    expect(cmd.deployConfig.crashWindow).toBe(30);
-  });
-
   describe('NEXT_DEPLOYMENT_ID generation', () => {
     it('detects Next.js in release dir with next.config.ts', () => {
       writeFileSync(join(tempDir, 'next.config.ts'), 'export default {}', 'utf-8');
